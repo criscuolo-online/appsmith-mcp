@@ -74,6 +74,16 @@ DATASOURCE_CONFIG_DEFAULTS: dict[str, dict] = {
         },
         "connection": {"mode": "READ_WRITE", "ssl": {"authType": "DEFAULT"}},
     },
+    "mssql-plugin": {
+        "endpoints": [{"host": "", "port": 1433}],
+        "authentication": {
+            "authenticationType": "dbAuth",
+            "databaseName": "",
+            "username": "",
+            "password": "",
+        },
+        "connection": {"mode": "READ_WRITE", "ssl": {"authType": "DEFAULT"}},
+    },
     "mongo-plugin": {
         "endpoints": [{"host": "", "port": 27017}],
         "authentication": {
@@ -84,4 +94,24 @@ DATASOURCE_CONFIG_DEFAULTS: dict[str, dict] = {
         },
         "connection": {"mode": "READ_WRITE", "ssl": {"authType": "DEFAULT"}},
     },
+}
+
+
+# App-side workflow queries (plugin `workflow-plugin`, docs/workflows-probe-findings.md (e), (i)). The
+# editor creates them with an embedded datasource; request types and formData keys are the plugin
+# form's (`GET /api/v1/plugins/<id>/form`, read live).
+WORKFLOW_PLUGIN_PACKAGE = "workflow-plugin"
+WORKFLOW_QUERY_DATASOURCE_NAME = "DEFAULT_REST_DATASOURCE"
+WORKFLOW_QUERY_REQUEST_TYPES: dict[str, str] = {
+    "trigger": "TRIGGER_WORKFLOW",
+    "get_requests": "GET_REQUESTS",
+    "resolve_requests": "RESOLVE_REQUESTS",
+}
+# request_type -> {tool field: (formData key, default or None)}
+WORKFLOW_QUERY_FIELDS: dict[str, dict[str, tuple[str, str | None]]] = {
+    "trigger": {"trigger_data": ("triggerData", None)},
+    "get_requests": {"request_status": ("requestStatus", "PENDING"), "limit": ("limit", "10"),
+                     "skip": ("skip", "0")},
+    "resolve_requests": {"request_id": ("requestId", None), "resolution": ("requestResolution", None),
+                         "metadata": ("requestResolutionMetadata", None)},
 }

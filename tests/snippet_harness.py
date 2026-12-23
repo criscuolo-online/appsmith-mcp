@@ -21,8 +21,18 @@ const __state = {
     canvasWidgets: __SEED.widgets,
     actions: __SEED.actions || [],
     jsActions: __SEED.jsActions || [],
-    pageList: { currentPageId: "p1", applicationId: "a1", pages: [{ pageId: "p1", pageName: "Page1" }] },
+    // Appsmith reloads the page list with the app it opens: by default it follows the current
+    // application. A seed can pin it (e.g. a stale list of another app).
+    pageList: __SEED.pageList || { currentPageId: "p1",
+      get applicationId() { const a = __state.ui.applications.currentApplication; return (a && a.id) || ""; },
+      get pages() {
+        const a = __state.ui.applications.currentApplication;
+        return a && Array.isArray(a.pages) && a.pages.length
+          ? a.pages.map((p, i) => ({ pageId: p.id, basePageId: p.baseId || p.id, pageName: `Page${i + 1}` }))
+          : [{ pageId: "p1", pageName: "Page1" }];
+      } },
     app: { store: {} },
+    workflows: __SEED.workflows || {},
     moduleInstances: __SEED.moduleInstances || {},
     modules: __SEED.moduleEntities || {},
     moduleInstanceEntities: __SEED.moduleInstanceEntities || { actions: [], jsCollections: [] },
@@ -40,9 +50,42 @@ const __state = {
 };
 let __n = 1;
 const __subs = new Set();
+// The editor URL of an app, as the address bar shows it once the editor holds that app: the
+// slug form when the app has a slug, else the legacy id form. No app: the dashboard.
+// The page is the app's default page (its first, when the app lists pages), else "p1".
+const __pageOf = app => (Array.isArray(app.pages) && app.pages.length
+  && ((app.pages.find(p => p.isDefault) || app.pages[0]).id)) || "p1";
+const __urlFor = app => !app || !app.id ? "http://appsmith/applications"
+  : app.slug ? `http://appsmith/app/${app.slug}/page1-${__pageOf(app)}/edit`
+  : `http://appsmith/applications/${app.id}/pages/${__pageOf(app)}/edit`;
+const __defaultUrl = __urlFor(__state.ui.applications && __state.ui.applications.currentApplication);
+if (__SEED.appLoadsAfterMs) {
+  // The editor is still (re)initialising: no current application (or a stale one,
+  // `__SEED.staleApp`) until it has loaded.
+  const loaded = __state.ui.applications.currentApplication;
+  __state.ui.applications = { ...__state.ui.applications, currentApplication: __SEED.staleApp || {} };
+  setTimeout(() => { __state.ui.applications = { ...__state.ui.applications, currentApplication: loaded }; }, __SEED.appLoadsAfterMs);
+}
 globalThis.window = globalThis;
-globalThis.document = { cookie: "XSRF-TOKEN=x", location: { href: __SEED.url || "http://appsmith/app/a/page1-p1/edit" } };
+globalThis.document = { cookie: "XSRF-TOKEN=x", location: { href: __SEED.url || __defaultUrl },
+                        visibilityState: __SEED.visibility || "visible" };
 window.location = document.location;
+if (__SEED.dom) {
+  // Optional fake DOM: `__SEED.dom` lists elements as {match: [selector, ...], width, height,
+  // text}. A selector list ("a, b") matches an element when any part is in its `match`.
+  const elementOf = e => ({
+    getBoundingClientRect: () => ({ x: e.x || 0, y: e.y || 0, width: e.width || 0, height: e.height || 0 }),
+    scrollIntoView: () => {},
+    __opacity: e.opacity === undefined ? 1 : e.opacity,
+    innerText: e.text || "",
+    querySelectorAll: () => [],
+  });
+  const hits = sel => __SEED.dom.filter(e => sel.split(",").map(x => x.trim()).some(x => (e.match || []).includes(x)));
+  document.querySelector = sel => { const e = hits(sel)[0]; return e ? elementOf(e) : null; };
+  document.querySelectorAll = sel => hits(sel).map(elementOf);
+  document.getElementById = id => document.querySelector("#" + id);
+  globalThis.getComputedStyle = el => ({ opacity: String(el.__opacity) });
+}
 window.__store = {
   getState: () => __state,
   subscribe: (fn) => { __subs.add(fn); return () => __subs.delete(fn); },
@@ -65,6 +108,204 @@ window.__store = {
       };
       const parent = cw[p.widgetId];
       if (parent) parent.children = [...(parent.children || []), p.newWidgetId];
+      // `__SEED.classicChildren[type]` lists the widgets a blueprint creates inside it (a modal's
+      // close/cancel buttons); "${self}" in a string prop is the new widget's auto name.
+      const self = cw[p.newWidgetId];
+      ((__SEED.classicChildren || {})[p.type] || []).forEach((k, i) => {
+        const id = p.newWidgetId + "_k" + i;
+        const props = JSON.parse(JSON.stringify(k.props || {}).split("${self}").join(self.widgetName));
+        cw[id] = { dynamicBindingPathList: [], dynamicTriggerPathList: [], ...props,
+                   widgetId: id, type: k.type, parentId: self.widgetId, widgetName: k.type.split("_")[0] + i };
+        self.children = [...(self.children || []), id];
+      });
+    } else if (a.type === "ANVIL_ADD_NEW_WIDGET") {
+      // Minimal emulation of the Anvil addition saga: the widget is created under the highlight's
+      // canvas (a detached one under "0", outside any layout) and listed in a new row at
+      // `rowIndex` of the layout named by `layoutOrder`. `__SEED.anvilChildren[type]` lists the
+      // child widgets a blueprint creates inside it (a Card's Zone), named as given.
+      const { newWidget: nw, highlight: h } = a.payload;
+      const mk = (id, type, parentId, name) => {
+        const d = JSON.parse(JSON.stringify((__SEED.defaults || {})[type] || {}));
+        // Like the editor: the default name prefix plus the first number not in use.
+        const taken = new Set(Object.values(cw).map(x => x.widgetName));
+        let auto = null;
+        for (let n = 1; !auto; n++) if (!taken.has((d.widgetName || type.split("_")[0]) + n)) auto = (d.widgetName || type.split("_")[0]) + n;
+        cw[id] = {
+          dynamicBindingPathList: [], dynamicTriggerPathList: [], ...d,
+          widgetId: id, type, parentId, children: [],
+          widgetName: name || auto,
+        };
+        if (cw[parentId]) cw[parentId].children = [...(cw[parentId].children || []), id];
+        return cw[id];
+      };
+      const parentId = nw.detachFromLayout ? "0" : h.canvasId;
+      const w = mk(nw.newWidgetId, nw.type, parentId);
+      if (!nw.detachFromLayout) {
+        let level = cw[parentId].layout, node = null;
+        for (const lid of h.layoutOrder) { node = level.find(l => l.layoutId === lid); level = node.layout; }
+        node.layout.splice(h.rowIndex, 0, { layoutId: "row_" + w.widgetId, layoutType: "ALIGNED_WIDGET_ROW", insertChild: true,
+          layout: [{ widgetId: w.widgetId, widgetType: w.type, alignment: h.alignment }] });
+      } else {
+        w.layout = [{ layoutId: "col_" + w.widgetId, layoutType: "ALIGNED_LAYOUT_COLUMN", isDropTarget: true, layout: [] }];
+      }
+      const kids = ((__SEED.anvilChildren || {})[nw.type] || []).map((k, i) => {
+        const c = mk(w.widgetId + "_c" + i, k.type, w.widgetId, k.widgetName);
+        c.layout = [{ layoutId: "lz_" + c.widgetId, layoutType: "ZONE", isDropTarget: true, layout: [] }];
+        return c;
+      });
+      if (kids.length) {
+        w.layout = [{ layoutId: "col_" + w.widgetId, layoutType: "WIDGET_COLUMN", isDropTarget: false,
+          layout: kids.map(c => ({ widgetId: c.widgetId, widgetType: c.type, alignment: "start" })) }];
+      }
+    } else if (a.type === "ANVIL_SECTION_ZONES_UPDATE") {
+      // Emulates updateZonesCountOfSectionSaga (sectionSagas.ts): fewer zones merge the last
+      // zones into the one before them (their widgets move there); more zones are appended
+      // empty (named from `__SEED.newZoneNames` when given). Then an even split and zoneCount.
+      // Like the reducer, the result is a new canvasWidgets object.
+      const next = JSON.parse(JSON.stringify(cw));
+      const { sectionWidgetId: sid, zoneCount: n } = a.payload;
+      const sec = next[sid];
+      const order = () => sec.layout[0].layout.map(e => e.widgetId);
+      while (order().length > n) {
+        const o = order();
+        const from = next[o[o.length - 1]], into = next[o[o.length - 2]];
+        into.layout[0].layout.push(...from.layout[0].layout);
+        into.children = [...(into.children || []), ...(from.children || [])];
+        for (const c of from.children || []) next[c].parentId = into.widgetId;
+        sec.layout[0].layout = sec.layout[0].layout.filter(e => e.widgetId !== from.widgetId);
+        sec.children = sec.children.filter(c => c !== from.widgetId);
+        delete next[from.widgetId];
+      }
+      const names = [...(__SEED.newZoneNames || [])];
+      for (let k = 0; order().length < n; k++) {
+        const id = sid + "_z" + k;
+        const taken = new Set(Object.values(next).map(x => x.widgetName));
+        let name = names.shift();
+        for (let m = 1; !name; m++) if (!taken.has("Zone" + m)) name = "Zone" + m;
+        next[id] = { widgetId: id, widgetName: name, type: "ZONE_WIDGET", parentId: sid, children: [],
+          dynamicBindingPathList: [], dynamicTriggerPathList: [],
+          layout: [{ layoutId: "lz_" + id, layoutType: "ZONE", isContainer: true, isDropTarget: true, isPermanent: true, layout: [] }] };
+        sec.children.push(id);
+        sec.layout[0].layout.push({ widgetId: id, widgetType: "ZONE_WIDGET", alignment: "start" });
+      }
+      sec.spaceDistributed = {};
+      order().forEach((z, i) => {
+        const share = i < n - 1 ? Math.floor(12 / n) : 12 - Math.floor(12 / n) * (n - 1);
+        next[z].flexGrow = share;
+        sec.spaceDistributed[z] = share;
+      });
+      sec.zoneCount = n;
+      __state.entities.canvasWidgets = next;
+    } else if (a.type === "ANVIL_SPACE_DISTRIBUTION_UPDATE") {
+      // Emulates reDistributeZoneSpaces (anvilSpaceDistributionSagas.ts): the section is the
+      // first listed zone's parent; each of its zones takes its listed share as flexGrow.
+      const dist = a.payload.zonesDistributed;
+      const sid0 = (cw[Object.keys(dist)[0]] || {}).parentId || "0";
+      // Like the saga, nothing to write when every zone already has its share: the state
+      // object stays the same.
+      const sec0 = cw[sid0] || {};
+      const unchanged = (sec0.children || []).every(z => !dist[z]
+        || (cw[z] && cw[z].flexGrow === dist[z] && (sec0.spaceDistributed || {})[z] === dist[z]));
+      if (unchanged) { for (const fn of __subs) fn(); return a; }
+      const next = JSON.parse(JSON.stringify(cw));
+      const sid = sid0;
+      const sec = next[sid];
+      sec.spaceDistributed = {};
+      for (const z of sec.children || []) {
+        if (next[z] && dist[z]) next[z].flexGrow = dist[z];
+        sec.spaceDistributed[z] = next[z] && next[z].flexGrow;
+      }
+      __state.entities.canvasWidgets = next;
+    } else if (a.type === "ANVIL_MOVE_WIDGET") {
+      // Emulates moveWidgetsSaga (anvilDraggingSagas): take each widget out of its parent (an
+      // emptied non-permanent layout goes with it), list it at `rowIndex` of the layout named by
+      // `layoutOrder` (in a new row, or as a plain entry when dropped on a section), and delete
+      // an emptied zone that was its section's only zone, with the section.
+      const next = JSON.parse(JSON.stringify(cw));
+      const { highlight: h, movedWidgets, dragMeta } = a.payload;
+      const prune = (layouts, id) => (layouts || []).map(l => {
+        const kept = (l.layout || []).filter(e => !(e && !e.layoutId && e.widgetId === id));
+        const inner = kept.map(e => (e && e.layoutId ? prune([e], id)[0] : e)).filter(Boolean);
+        const out = { ...l, layout: inner };
+        return out.isPermanent || out.layout.length ? out : null;
+      }).filter(Boolean);
+      for (const m of movedWidgets) {
+        const w = next[m.widgetId];
+        const prev = next[w.parentId];
+        if (prev) {
+          prev.children = (prev.children || []).filter(c => c !== w.widgetId);
+          prev.layout = prune(prev.layout, w.widgetId);
+        }
+        w.parentId = h.canvasId;
+        const p = next[h.canvasId];
+        p.children = [...(p.children || []), w.widgetId];
+        let level = p.layout, node = null;
+        for (const lid of h.layoutOrder) { node = level.find(l => l.layoutId === lid); level = node.layout; }
+        const entry = { widgetId: w.widgetId, widgetType: w.type, alignment: h.alignment };
+        node.layout.splice(h.rowIndex, 0, dragMeta.draggedOn === "SECTION" ? entry
+          : { layoutId: "mrow_" + w.widgetId, layoutType: "ALIGNED_WIDGET_ROW", insertChild: true, layout: [entry] });
+        const zone = next[m.parentId];
+        const section = zone && next[zone.parentId];
+        if (zone && zone.type === "ZONE_WIDGET" && !(zone.children || []).length && section
+            && (section.children || []).length === 1) {
+          delete next[zone.widgetId];
+          const holder = next[section.parentId];
+          if (holder) {
+            holder.children = (holder.children || []).filter(c => c !== section.widgetId);
+            holder.layout = prune(holder.layout, section.widgetId);
+          }
+          delete next[section.widgetId];
+        }
+      }
+      __state.entities.canvasWidgets = next;
+    } else if (a.type === "UPDATE_JS_ACTION_BODY_INIT") {
+      // The JS saga re-parses the body into its member functions and saves it.
+      const col = (__state.entities.jsActions || []).find(j => j.config && j.config.id === a.payload.id);
+      if (col) {
+        const names = [...a.payload.body.matchAll(/^\s*(?:async\s+)?([A-Za-z_$][\w$]*)\s*\(/gm)].map(m => m[1]);
+        col.config = { ...col.config, body: a.payload.body, actions: names.map(name => ({ name })) };
+      }
+    } else if (a.type === "CREATE_APPLICATION_INIT" && (__SEED.createdApp || __SEED.createError)) {
+      // Emulates createApplicationSaga: CREATE_APPLICATION_SUCCESS appends the created app to
+      // applicationList, then the editor opens an app (`openedApp`, default the created one)
+      // and the URL follows it; CREATE_APPLICATION_ERROR sets createApplicationError.
+      // `editorStaysStale`: the URL moves to the created app but the store loads no app (seen
+      // live after creating from a deleted app's editor).
+      setTimeout(() => {
+        const apps = __state.ui.applications;
+        if (__SEED.createError) {
+          __state.ui.applications = { ...apps, createApplicationError: __SEED.createError };
+        } else {
+          const created = JSON.parse(JSON.stringify(__SEED.createdApp));
+          const opened = JSON.parse(JSON.stringify(__SEED.openedApp || __SEED.createdApp));
+          __state.ui.applications = { ...apps, applicationList: [...(apps.applicationList || []), created],
+            currentApplication: __SEED.editorStaysStale ? null : opened };
+          document.location.href = __urlFor(__SEED.editorStaysStale ? created : opened);
+        }
+        for (const fn of __subs) fn();
+      }, 30);
+    } else if (a.type === "WIDGET_SINGLE_DELETE" && __state.ui.applications.currentApplication
+               && ((__state.ui.applications.currentApplication.applicationDetail || {}).appPositioning || {}).type === "ANVIL") {
+      // Emulates deleteSaga on an Anvil page: the widget and its subtree go, the parent drops it
+      // from children and layout (an emptied non-permanent layout goes with it). A new object.
+      const next = JSON.parse(JSON.stringify(cw));
+      const { widgetId: id } = a.payload;
+      if (!(__SEED.undeletable || []).includes(id) && next[id]) {
+        const drop = x => { for (const c of (next[x] && next[x].children) || []) drop(c); delete next[x]; };
+        const parent = next[next[id].parentId];
+        drop(id);
+        if (parent) {
+          const prune = layouts => (layouts || []).map(l => {
+            const inner = (l.layout || []).filter(e => !(e && !e.layoutId && e.widgetId === id))
+              .map(e => (e && e.layoutId ? prune([e])[0] : e)).filter(Boolean);
+            const o = { ...l, layout: inner };
+            return o.isPermanent || o.layout.length ? o : null;
+          }).filter(Boolean);
+          parent.children = (parent.children || []).filter(c => c !== id);
+          parent.layout = prune(parent.layout);
+        }
+      }
+      __state.entities.canvasWidgets = next;
     } else if (a.type === "RUN_QUERY_MODULE_INSTANCE_INIT") {
       // Emulates the editor running a query-module instance: its public action gets the result.
       const pub = (__state.entities.moduleInstanceEntities.actions || [])
@@ -96,8 +337,17 @@ globalThis.fetch = async (url, opts = {}) => {
   let body = opts.body;
   try { body = body ? JSON.parse(body) : body; } catch (e) {}
   __log.fetches.push({ url, method: opts.method || "GET", body });
+  if (__SEED.serveLiveDsl && /\/api\/v1\/pages\/[^/?]+/.test(url) && (opts.method || "GET") === "GET") {
+    // The server's copy of the page is the live store: as if the editor's own save had landed.
+    const cw = __state.entities.canvasWidgets;
+    const nest = id => { const n = { ...cw[id] }; n.children = (n.children || []).filter(c => cw[c]).map(nest); return n; };
+    const payload = { responseMeta: { status: 200, success: true }, data: { layouts: [{ dsl: nest("0") }] } };
+    return { status: 200, ok: true, json: async () => payload, text: async () => JSON.stringify(payload) };
+  }
   const hit = (__SEED.responses || []).find(r => url.includes(r.match) && (!r.method || r.method === (opts.method || "GET")));
   const status = hit ? (hit.status || 200) : 200;
+  // `raw` answers with that text as the body (e.g. "" for an empty 200): json() then fails.
+  if (hit && typeof hit.raw === "string") return { status, ok: status < 300, json: async () => JSON.parse(hit.raw), text: async () => hit.raw };
   // `bodies` answers successive calls in order (the last one repeats).
   const payload = !hit ? { responseMeta: { status: 200, success: true }, data: {} }
     : hit.bodies ? (hit.bodies.length > 1 ? hit.bodies.shift() : hit.bodies[0]) : hit.body;
@@ -117,6 +367,7 @@ const __script = fs.readFileSync(process.argv[3], "utf8");
     result, error,
     widgets: __state.entities.canvasWidgets,
     dispatched: __log.dispatched, fetches: __log.fetches,
+    responses: __SEED.responses || [],
   }));
   process.exit(0);
 })();
@@ -137,6 +388,7 @@ class FakeClient:
         self.calls = []
         self.last = None
         self.ws = None
+        self.navigations = []
 
     async def connect(self):
         return None
@@ -144,8 +396,14 @@ class FakeClient:
     async def reset(self):
         return None
 
-    async def run_snippet(self, snippet, json_constants=None, wait_for_save=False):
-        script = build_snippet_script(snippet, json_constants, wait_for_save)
+    async def navigate(self, url):
+        """A full page load of `url`: the store then looks like `seed["afterNavigate"]` (merged
+        into the seed), or stays as it was."""
+        self.navigations.append(url)
+        self.seed = {**self.seed, **(self.seed.get("afterNavigate") or {}), "url": url}
+
+    async def run_snippet(self, snippet, json_constants=None, js_helpers=None, wait_for_save=False):
+        script = build_snippet_script(snippet, json_constants, js_helpers, wait_for_save)
         with tempfile.TemporaryDirectory() as tmp:
             seed_path = Path(tmp) / "seed.json"
             script_path = Path(tmp) / "script.js"
@@ -162,8 +420,9 @@ class FakeClient:
         out = json.loads(proc.stdout)
         if out.get("error"):
             raise RuntimeError(out["error"])
-        # Carry the mutated store into the next call, like a live editor would.
-        self.seed = {**self.seed, "widgets": out["widgets"]}
+        # Carry the mutated store into the next call, like a live editor would; `bodies` sequences
+        # carry on too, as a server's answers would.
+        self.seed = {**self.seed, "widgets": out["widgets"], "responses": out["responses"]}
         self.calls.append(out)
         self.last = out
         return out["result"]

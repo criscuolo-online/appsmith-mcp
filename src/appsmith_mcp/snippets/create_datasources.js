@@ -1,5 +1,5 @@
 (async () => {
-    const xsrf = decodeURIComponent(document.cookie.split('; ').find(c => c.startsWith('XSRF-TOKEN='))?.slice('XSRF-TOKEN='.length) || '');
+    /*@include _xsrf*/
     const out = [];
     let lastWorkspaceId = null;
     for (const d of DATASOURCES) {

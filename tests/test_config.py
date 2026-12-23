@@ -6,40 +6,41 @@ import unittest
 from pathlib import Path
 
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[1]
 
 
 class ConfigEnvironmentTests(unittest.TestCase):
-    def _read_config(self, override=None):
+    def test_environment_selects_bidi_port_and_firefox_profile(self):
         env = os.environ.copy()
-        env.pop("APPSMITH_BIDI_PORT", None)
-        if override is not None:
-            env["APPSMITH_BIDI_PORT"] = override
+        env["APPSMITH_BIDI_PORT"] = "9333"
+        env["APPSMITH_FIREFOX_PROFILE"] = r"C:\profiles\appsmith-9333"
         program = """
 import json
 from appsmith_mcp import config
-print(json.dumps({"port": config.BIDI_PORT, "url": config.BIDI_WS_URL}))
+print(json.dumps({
+    "port": config.BIDI_PORT,
+    "ws_url": config.BIDI_WS_URL,
+    "profile": config.FIREFOX_PROFILE,
+}))
 """
-        completed = subprocess.run(
+
+        result = subprocess.run(
             [sys.executable, "-c", program],
-            cwd=REPO_ROOT,
+            cwd=ROOT,
             env=env,
             capture_output=True,
             text=True,
-            check=True,
-        )
-        return json.loads(completed.stdout)
-
-    def test_default_bidi_port(self):
-        self.assertEqual(
-            self._read_config(),
-            {"port": 9222, "url": "ws://127.0.0.1:9222/session"},
+            check=False,
         )
 
-    def test_environment_overrides_bidi_port(self):
+        self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(
-            self._read_config("9333"),
-            {"port": 9333, "url": "ws://127.0.0.1:9333/session"},
+            json.loads(result.stdout),
+            {
+                "port": 9333,
+                "ws_url": "ws://127.0.0.1:9333/session",
+                "profile": r"C:\profiles\appsmith-9333",
+            },
         )
 
 

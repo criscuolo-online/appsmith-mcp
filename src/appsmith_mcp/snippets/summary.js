@@ -7,5 +7,6 @@
         widgets: { count: Object.keys(cw).length, types: [...new Set(Object.values(cw).map(w => w.type))] },
         datasources: ds.length,
         queries: actions.length,
+        layoutSystem: __layoutSystem(),
     };
 })()

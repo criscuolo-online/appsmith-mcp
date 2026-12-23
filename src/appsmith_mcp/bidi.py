@@ -3,16 +3,20 @@ import json
 
 import websockets
 
-from appsmith_mcp.config import BIDI_WS_URL
+from appsmith_mcp.config import BIDI_PORT, BIDI_WS_URL
 from appsmith_mcp.snippets import SAVE_WAIT_JS
 
 
-def build_snippet_script(snippet, json_constants=None, wait_for_save=False):
-    """Compose the page-context expression for a snippet: JSON constants become scoped
-    consts, optionally chained through SAVE_WAIT_JS."""
+def build_snippet_script(snippet, json_constants=None, js_helpers=None, wait_for_save=False):
+    """Compose the page-context expression for a snippet: JSON constants and raw JS helpers
+    become scoped consts, optionally chained through SAVE_WAIT_JS."""
     prelude = "".join(
         f"const {name} = {json.dumps(value)};\n"
         for name, value in (json_constants or {}).items()
+    )
+    prelude += "".join(
+        f"const {name} = ({code});\n"
+        for name, code in (js_helpers or {}).items()
     )
     if wait_for_save:
         body = f"return await ({SAVE_WAIT_JS})(await ({snippet}));"
@@ -24,8 +28,8 @@ def build_snippet_script(snippet, json_constants=None, wait_for_save=False):
 class BiDiClient:
     def __init__(self):
         self.ws = None
-        self.session_id = None
         self.context_id = None
+        self.session_id = None
         self.next_id = 1
         self.lock = asyncio.Lock()
 
@@ -36,14 +40,21 @@ class BiDiClient:
             self.ws = await websockets.connect(BIDI_WS_URL, max_size=None)
         except OSError as e:
             self.ws = None
+            # Connection refused (WinError 1225 / ECONNREFUSED): no Firefox listening on the BiDi
+            # port. Turn the cryptic OS error into an actionable instruction instead of failing raw.
             raise RuntimeError(
                 f"Can't reach the Firefox BiDi bridge at {BIDI_WS_URL} — no Firefox is listening on "
-                f"that port. Launch it with `./launch.sh <port> <profile>`, log in, open the "
-                f"Appsmith editor and retry. (Underlying error: {e})"
+                f"that port. Launch it, e.g. `./launch.sh <port> <profile>` (default port 9222; this "
+                f"instance uses APPSMITH_BIDI_PORT if set) or `python login.py <.env file>` to relaunch "
+                f"and log in, then open the Appsmith editor and retry. (Underlying error: {e})"
             ) from e
         try:
             result = await self._send("session.new", {"capabilities": {"alwaysMatch": {}}})
         except RuntimeError as e:
+            # Firefox allows only ONE active BiDi session. If a previous MCP process was killed
+            # without cleanly ending its session (the atexit session.end doesn't reliably run on
+            # a Windows kill), the slot leaks and session.new fails here — and we can't end the
+            # orphan from this connection. Turn the cryptic BiDi error into actionable guidance.
             if "Maximum number of active sessions" in str(e) or "session not created" in str(e):
                 try:
                     await self.ws.close()
@@ -52,8 +63,8 @@ class BiDiClient:
                 self.ws = None
                 raise RuntimeError(
                     "Firefox already has an active BiDi session from a previous MCP run "
-                    "(only one is allowed). Close and relaunch Firefox with "
-                    "`./launch.sh <port> <profile>`, then retry. "
+                    "(only one is allowed). Close and relaunch Firefox — e.g. "
+                    "./launch.sh <port> <profile> or `python login.py <.env file>` — then retry. "
                     "It can also be held by another Claude Code session running its own appsmith-mcp."
                 ) from e
             raise
@@ -83,6 +94,9 @@ class BiDiClient:
 
     async def reset(self):
         if self.ws is not None:
+            # End the session before dropping the socket. Closing the websocket alone can
+            # leave Firefox holding the session, and since it only allows one at a time
+            # every later reconnect then fails with "Maximum number of active sessions".
             if self.session_id is not None:
                 try:
                     await asyncio.wait_for(self._send("session.end", {}), timeout=3)
@@ -129,19 +143,40 @@ class BiDiClient:
     async def get_url(self):
         """Return the URL currently loaded in the attached browsing context."""
         tree = await self._send("browsingContext.getTree", {})
-        return next(
-            (ctx.get("url") for ctx in tree["contexts"] if ctx["context"] == self.context_id),
-            None,
-        )
+        return tree["contexts"][0].get("url")
 
-    async def run_snippet(self, snippet, json_constants=None, wait_for_save=False):
+    async def run_snippet(self, snippet, json_constants=None, js_helpers=None, wait_for_save=False):
         """Run a fixed JS snippet. `json_constants` is a dict of name->python value;
-        each value is JSON-serialized and injected as scoped consts. When
-        `wait_for_save` is set, the result is passed through SAVE_WAIT_JS, which
-        resolves once the page save-cycle has settled so a follow-up call can't
-        race a rollback. The snippet itself is fixed code authored in this repo —
-        never accept snippets from tool input."""
-        return await self._evaluate(build_snippet_script(snippet, json_constants, wait_for_save))
+        each value is JSON-serialized and injected as scoped consts. `js_helpers`
+        is a dict of name->raw-JS-expression (e.g. a shared function); each is
+        injected as a scoped const *without* JSON-encoding, so the snippet's IIFE
+        can close over and call it. When `wait_for_save` is set, the result is
+        passed through SAVE_WAIT_JS, which resolves once the page save-cycle has
+        settled so a follow-up call can't race a rollback. Both `json_constants`
+        and `js_helpers` are fixed code authored in this repo — never accept
+        snippets from tool input."""
+        return await self._evaluate(build_snippet_script(snippet, json_constants, js_helpers, wait_for_save))
+
+    async def capture_screenshot(self, clip=None, origin=None):
+        """Return a base64-encoded PNG of the attached browsing context. Reuses the single
+        existing BiDi session (Firefox allows only one active session). `origin="document"`
+        captures the whole scrollable page instead of the viewport; `clip={"type":"box",
+        "x","y","width","height"}` restricts capture to a region (viewport coords)."""
+        params = {"context": self.context_id}
+        if origin:
+            params["origin"] = origin
+        if clip:
+            params["clip"] = clip
+        try:
+            result = await self._send("browsingContext.captureScreenshot", params)
+        except RuntimeError as exc:
+            # `origin`/`clip` were added to captureScreenshot after the command shipped; fall
+            # back to the bare form on Firefox builds that reject them.
+            if "invalid argument" not in str(exc) or len(params) == 1:
+                raise
+            result = await self._send("browsingContext.captureScreenshot",
+                                      {"context": self.context_id})
+        return result.get("data")
 
     async def _send(self, method, params, timeout=60):
         async with self.lock:
@@ -152,12 +187,18 @@ class BiDiClient:
             try:
                 await self.ws.send(json.dumps({"id": cmd_id, "method": method, "params": params}))
                 while True:
+                    # Bound the wait so a hung script.evaluate (e.g. an infinite loop in a
+                    # snippet, or a navigation mid-eval) can't block the server forever —
+                    # ensure_ready's reconnect path can then recover.
                     msg = json.loads(await asyncio.wait_for(self.ws.recv(), timeout=timeout))
                     if msg.get("id") == cmd_id:
                         if msg.get("type") == "error":
                             raise RuntimeError(f"BiDi error: {msg}")
                         return msg.get("result", {})
-            except websockets.exceptions.ConnectionClosed as exc:
+            except websockets.ConnectionClosed as exc:
+                # The browser went away mid-command; distinguish this from an Appsmith-side
+                # failure so the caller knows the write may have half-landed. Drop the dead
+                # socket so the next ensure_ready() reconnects instead of reusing it forever.
                 self.ws = None
                 self.session_id = None
                 self.context_id = None
@@ -176,12 +217,7 @@ class BiDiClient:
             "resultOwnership": "none",
         })
         if result.get("type") == "exception":
-            ex = result.get("exceptionDetails", {})
-            text = ex.get("text", "Unknown evaluation error")
-            stack = ex.get("stackTrace", {}).get("callFrames", [])
-            if stack:
-                text += f"\n  at {stack[0].get('functionName', '<anonymous>')} ({stack[0].get('url')}:{stack[0].get('lineNumber')})"
-            raise RuntimeError(f"Snippet error: {text}")
+            raise RuntimeError(f"JS exception: {result.get('exceptionDetails')}")
         return self._unwrap_remote_value(result.get("result"))
 
     @staticmethod

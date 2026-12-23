@@ -1,0 +1,678 @@
+{
+ "_source": "docs/anvil-probe-findings.md, finding (c): layout trees saved by the editor and re-read from the server.",
+ "empty_page": {
+  "0": {
+   "widgetId": "0",
+   "widgetName": "MainContainer",
+   "type": "CANVAS_WIDGET",
+   "parentId": null,
+   "detachFromLayout": true,
+   "children": [],
+   "dynamicBindingPathList": [],
+   "dynamicTriggerPathList": [],
+   "layout": [
+    {
+     "layoutId": "L0",
+     "layoutType": "LAYOUT_COLUMN",
+     "isDropTarget": true,
+     "isPermanent": true,
+     "childTemplate": {
+      "layoutId": "",
+      "layoutType": "WIDGET_ROW",
+      "insertChild": true,
+      "maxChildLimit": 1,
+      "layout": []
+     },
+     "layout": []
+    }
+   ]
+  }
+ },
+ "one_section_two_zones": {
+  "0": {
+   "widgetId": "0",
+   "widgetName": "MainContainer",
+   "type": "CANVAS_WIDGET",
+   "parentId": null,
+   "detachFromLayout": true,
+   "children": [
+    "S",
+    "M"
+   ],
+   "dynamicBindingPathList": [],
+   "dynamicTriggerPathList": [],
+   "layout": [
+    {
+     "layoutId": "L0",
+     "layoutType": "LAYOUT_COLUMN",
+     "isDropTarget": true,
+     "isPermanent": true,
+     "childTemplate": {
+      "layoutId": "",
+      "layoutType": "WIDGET_ROW",
+      "insertChild": true,
+      "maxChildLimit": 1,
+      "layout": []
+     },
+     "layout": [
+      {
+       "layoutId": "RS",
+       "layoutType": "WIDGET_ROW",
+       "insertChild": true,
+       "maxChildLimit": 1,
+       "layout": [
+        {
+         "widgetId": "S",
+         "widgetType": "SECTION_WIDGET",
+         "alignment": "start"
+        }
+       ]
+      }
+     ]
+    }
+   ]
+  },
+  "S": {
+   "widgetId": "S",
+   "widgetName": "Section1",
+   "type": "SECTION_WIDGET",
+   "parentId": "0",
+   "children": [
+    "Z1",
+    "Z2"
+   ],
+   "dynamicBindingPathList": [],
+   "dynamicTriggerPathList": [],
+   "zoneCount": 2,
+   "spaceDistributed": {
+    "Z1": 6,
+    "Z2": 6
+   },
+   "layout": [
+    {
+     "layoutId": "LS",
+     "layoutType": "SECTION",
+     "isContainer": true,
+     "isDropTarget": true,
+     "isPermanent": true,
+     "maxChildLimit": 4,
+     "layout": [
+      {
+       "widgetId": "Z1",
+       "widgetType": "ZONE_WIDGET",
+       "alignment": "start"
+      },
+      {
+       "widgetId": "Z2",
+       "widgetType": "ZONE_WIDGET",
+       "alignment": "start"
+      }
+     ]
+    }
+   ]
+  },
+  "Z1": {
+   "widgetId": "Z1",
+   "widgetName": "Zone1",
+   "type": "ZONE_WIDGET",
+   "parentId": "S",
+   "children": [
+    "B"
+   ],
+   "dynamicBindingPathList": [],
+   "dynamicTriggerPathList": [],
+   "flexGrow": 6,
+   "elevatedBackground": true,
+   "layout": [
+    {
+     "layoutId": "LZ1",
+     "layoutType": "ZONE",
+     "isContainer": true,
+     "isDropTarget": true,
+     "isPermanent": true,
+     "layoutStyle": {
+      "border": "none",
+      "height": "100%"
+     },
+     "layout": [
+      {
+       "layoutId": "RB",
+       "layoutType": "ALIGNED_WIDGET_ROW",
+       "insertChild": true,
+       "allowedWidgetTypes": [
+        "SMALL_WIDGETS"
+       ],
+       "maxChildLimit": 0,
+       "layout": [
+        {
+         "widgetId": "B",
+         "widgetType": "WDS_BUTTON_WIDGET",
+         "alignment": "start"
+        }
+       ]
+      }
+     ]
+    }
+   ]
+  },
+  "Z2": {
+   "widgetId": "Z2",
+   "widgetName": "Zone2",
+   "type": "ZONE_WIDGET",
+   "parentId": "S",
+   "children": [],
+   "dynamicBindingPathList": [],
+   "dynamicTriggerPathList": [],
+   "flexGrow": 6,
+   "elevatedBackground": true,
+   "layout": [
+    {
+     "layoutId": "LZ2",
+     "layoutType": "ZONE",
+     "isContainer": true,
+     "isDropTarget": true,
+     "isPermanent": true,
+     "layoutStyle": {
+      "border": "none",
+      "height": "100%"
+     },
+     "layout": []
+    }
+   ]
+  },
+  "B": {
+   "widgetId": "B",
+   "widgetName": "Button1",
+   "type": "WDS_BUTTON_WIDGET",
+   "parentId": "Z1",
+   "children": [],
+   "dynamicBindingPathList": [],
+   "dynamicTriggerPathList": [],
+   "text": "Submit"
+  },
+  "M": {
+   "widgetId": "M",
+   "widgetName": "Modal1",
+   "type": "WDS_MODAL_WIDGET",
+   "parentId": "0",
+   "children": [],
+   "dynamicBindingPathList": [],
+   "dynamicTriggerPathList": [],
+   "detachFromLayout": true,
+   "isVisible": false,
+   "layout": [
+    {
+     "layoutId": "LM",
+     "layoutType": "ALIGNED_LAYOUT_COLUMN",
+     "isDropTarget": true,
+     "isPermanent": true,
+     "layoutStyle": {
+      "minHeight": "sizing-16"
+     },
+     "childTemplate": {
+      "layoutId": "",
+      "layoutType": "WIDGET_ROW",
+      "insertChild": true,
+      "layout": []
+     },
+     "layout": []
+    }
+   ]
+  }
+ },
+ "card_in_zone": {
+  "0": {
+   "widgetId": "0",
+   "widgetName": "MainContainer",
+   "type": "CANVAS_WIDGET",
+   "parentId": null,
+   "detachFromLayout": true,
+   "children": [
+    "S",
+    "M"
+   ],
+   "dynamicBindingPathList": [],
+   "dynamicTriggerPathList": [],
+   "layout": [
+    {
+     "layoutId": "L0",
+     "layoutType": "LAYOUT_COLUMN",
+     "isDropTarget": true,
+     "isPermanent": true,
+     "childTemplate": {
+      "layoutId": "",
+      "layoutType": "WIDGET_ROW",
+      "insertChild": true,
+      "maxChildLimit": 1,
+      "layout": []
+     },
+     "layout": [
+      {
+       "layoutId": "RS",
+       "layoutType": "WIDGET_ROW",
+       "insertChild": true,
+       "maxChildLimit": 1,
+       "layout": [
+        {
+         "widgetId": "S",
+         "widgetType": "SECTION_WIDGET",
+         "alignment": "start"
+        }
+       ]
+      }
+     ]
+    }
+   ]
+  },
+  "S": {
+   "widgetId": "S",
+   "widgetName": "Section1",
+   "type": "SECTION_WIDGET",
+   "parentId": "0",
+   "children": [
+    "Z1",
+    "Z2"
+   ],
+   "dynamicBindingPathList": [],
+   "dynamicTriggerPathList": [],
+   "zoneCount": 2,
+   "spaceDistributed": {
+    "Z1": 6,
+    "Z2": 6
+   },
+   "layout": [
+    {
+     "layoutId": "LS",
+     "layoutType": "SECTION",
+     "isContainer": true,
+     "isDropTarget": true,
+     "isPermanent": true,
+     "maxChildLimit": 4,
+     "layout": [
+      {
+       "widgetId": "Z1",
+       "widgetType": "ZONE_WIDGET",
+       "alignment": "start"
+      },
+      {
+       "widgetId": "Z2",
+       "widgetType": "ZONE_WIDGET",
+       "alignment": "start"
+      }
+     ]
+    }
+   ]
+  },
+  "Z1": {
+   "widgetId": "Z1",
+   "widgetName": "Zone1",
+   "type": "ZONE_WIDGET",
+   "parentId": "S",
+   "children": [
+    "B",
+    "C"
+   ],
+   "dynamicBindingPathList": [],
+   "dynamicTriggerPathList": [],
+   "flexGrow": 6,
+   "elevatedBackground": true,
+   "layout": [
+    {
+     "layoutId": "LZ1",
+     "layoutType": "ZONE",
+     "isContainer": true,
+     "isDropTarget": true,
+     "isPermanent": true,
+     "layoutStyle": {
+      "border": "none",
+      "height": "100%"
+     },
+     "layout": [
+      {
+       "layoutId": "RB",
+       "layoutType": "ALIGNED_WIDGET_ROW",
+       "insertChild": true,
+       "allowedWidgetTypes": [
+        "SMALL_WIDGETS"
+       ],
+       "maxChildLimit": 0,
+       "layout": [
+        {
+         "widgetId": "B",
+         "widgetType": "WDS_BUTTON_WIDGET",
+         "alignment": "start"
+        }
+       ]
+      },
+      {
+       "layoutId": "RC",
+       "layoutType": "ALIGNED_WIDGET_ROW",
+       "insertChild": true,
+       "allowedWidgetTypes": [],
+       "maxChildLimit": 1,
+       "layout": [
+        {
+         "widgetId": "C",
+         "widgetType": "WDS_CARD_WIDGET",
+         "alignment": "start"
+        }
+       ]
+      }
+     ]
+    }
+   ]
+  },
+  "Z2": {
+   "widgetId": "Z2",
+   "widgetName": "Zone2",
+   "type": "ZONE_WIDGET",
+   "parentId": "S",
+   "children": [],
+   "dynamicBindingPathList": [],
+   "dynamicTriggerPathList": [],
+   "flexGrow": 6,
+   "elevatedBackground": true,
+   "layout": [
+    {
+     "layoutId": "LZ2",
+     "layoutType": "ZONE",
+     "isContainer": true,
+     "isDropTarget": true,
+     "isPermanent": true,
+     "layoutStyle": {
+      "border": "none",
+      "height": "100%"
+     },
+     "layout": []
+    }
+   ]
+  },
+  "B": {
+   "widgetId": "B",
+   "widgetName": "Button1",
+   "type": "WDS_BUTTON_WIDGET",
+   "parentId": "Z1",
+   "children": [],
+   "dynamicBindingPathList": [],
+   "dynamicTriggerPathList": [],
+   "text": "Submit"
+  },
+  "M": {
+   "widgetId": "M",
+   "widgetName": "Modal1",
+   "type": "WDS_MODAL_WIDGET",
+   "parentId": "0",
+   "children": [],
+   "dynamicBindingPathList": [],
+   "dynamicTriggerPathList": [],
+   "detachFromLayout": true,
+   "isVisible": false,
+   "layout": [
+    {
+     "layoutId": "LM",
+     "layoutType": "ALIGNED_LAYOUT_COLUMN",
+     "isDropTarget": true,
+     "isPermanent": true,
+     "layoutStyle": {
+      "minHeight": "sizing-16"
+     },
+     "childTemplate": {
+      "layoutId": "",
+      "layoutType": "WIDGET_ROW",
+      "insertChild": true,
+      "layout": []
+     },
+     "layout": []
+    }
+   ]
+  },
+  "C": {
+   "widgetId": "C",
+   "widgetName": "Card1",
+   "type": "WDS_CARD_WIDGET",
+   "parentId": "Z1",
+   "children": [
+    "CZ"
+   ],
+   "dynamicBindingPathList": [],
+   "dynamicTriggerPathList": [],
+   "isCanvas": true,
+   "layout": [
+    {
+     "layoutId": "LC",
+     "layoutType": "WIDGET_COLUMN",
+     "isDropTarget": false,
+     "isPermanent": true,
+     "layout": [
+      {
+       "widgetId": "CZ",
+       "widgetType": "ZONE_WIDGET",
+       "alignment": "start"
+      }
+     ]
+    }
+   ]
+  },
+  "CZ": {
+   "widgetId": "CZ",
+   "widgetName": "Zone3",
+   "type": "ZONE_WIDGET",
+   "parentId": "C",
+   "children": [],
+   "dynamicBindingPathList": [],
+   "dynamicTriggerPathList": [],
+   "elevatedBackground": true,
+   "layout": [
+    {
+     "layoutId": "LCZ",
+     "layoutType": "ZONE",
+     "isContainer": true,
+     "isDropTarget": true,
+     "isPermanent": true,
+     "layoutStyle": {
+      "border": "none",
+      "height": "100%"
+     },
+     "layout": []
+    }
+   ]
+  }
+ },
+ "full_section": {
+  "0": {
+   "widgetId": "0",
+   "widgetName": "MainContainer",
+   "type": "CANVAS_WIDGET",
+   "parentId": null,
+   "detachFromLayout": true,
+   "children": [
+    "S"
+   ],
+   "dynamicBindingPathList": [],
+   "dynamicTriggerPathList": [],
+   "layout": [
+    {
+     "layoutId": "L0",
+     "layoutType": "LAYOUT_COLUMN",
+     "isDropTarget": true,
+     "isPermanent": true,
+     "childTemplate": {
+      "layoutId": "",
+      "layoutType": "WIDGET_ROW",
+      "insertChild": true,
+      "maxChildLimit": 1,
+      "layout": []
+     },
+     "layout": [
+      {
+       "layoutId": "RS",
+       "layoutType": "WIDGET_ROW",
+       "insertChild": true,
+       "maxChildLimit": 1,
+       "layout": [
+        {
+         "widgetId": "S",
+         "widgetType": "SECTION_WIDGET",
+         "alignment": "start"
+        }
+       ]
+      }
+     ]
+    }
+   ]
+  },
+  "S": {
+   "widgetId": "S",
+   "widgetName": "Section1",
+   "type": "SECTION_WIDGET",
+   "parentId": "0",
+   "children": [
+    "Z1",
+    "Z2",
+    "Z3",
+    "Z4"
+   ],
+   "dynamicBindingPathList": [],
+   "dynamicTriggerPathList": [],
+   "zoneCount": 4,
+   "spaceDistributed": {
+    "Z1": 3,
+    "Z2": 3,
+    "Z3": 3,
+    "Z4": 3
+   },
+   "layout": [
+    {
+     "layoutId": "LS",
+     "layoutType": "SECTION",
+     "isContainer": true,
+     "isDropTarget": true,
+     "isPermanent": true,
+     "maxChildLimit": 4,
+     "layout": [
+      {
+       "widgetId": "Z1",
+       "widgetType": "ZONE_WIDGET",
+       "alignment": "start"
+      },
+      {
+       "widgetId": "Z2",
+       "widgetType": "ZONE_WIDGET",
+       "alignment": "start"
+      },
+      {
+       "widgetId": "Z3",
+       "widgetType": "ZONE_WIDGET",
+       "alignment": "start"
+      },
+      {
+       "widgetId": "Z4",
+       "widgetType": "ZONE_WIDGET",
+       "alignment": "start"
+      }
+     ]
+    }
+   ]
+  },
+  "Z1": {
+   "widgetId": "Z1",
+   "widgetName": "Zone1",
+   "type": "ZONE_WIDGET",
+   "parentId": "S",
+   "children": [],
+   "dynamicBindingPathList": [],
+   "dynamicTriggerPathList": [],
+   "flexGrow": 3,
+   "elevatedBackground": true,
+   "layout": [
+    {
+     "layoutId": "LZ1",
+     "layoutType": "ZONE",
+     "isContainer": true,
+     "isDropTarget": true,
+     "isPermanent": true,
+     "layoutStyle": {
+      "border": "none",
+      "height": "100%"
+     },
+     "layout": []
+    }
+   ]
+  },
+  "Z2": {
+   "widgetId": "Z2",
+   "widgetName": "Zone2",
+   "type": "ZONE_WIDGET",
+   "parentId": "S",
+   "children": [],
+   "dynamicBindingPathList": [],
+   "dynamicTriggerPathList": [],
+   "flexGrow": 3,
+   "elevatedBackground": true,
+   "layout": [
+    {
+     "layoutId": "LZ2",
+     "layoutType": "ZONE",
+     "isContainer": true,
+     "isDropTarget": true,
+     "isPermanent": true,
+     "layoutStyle": {
+      "border": "none",
+      "height": "100%"
+     },
+     "layout": []
+    }
+   ]
+  },
+  "Z3": {
+   "widgetId": "Z3",
+   "widgetName": "Zone3",
+   "type": "ZONE_WIDGET",
+   "parentId": "S",
+   "children": [],
+   "dynamicBindingPathList": [],
+   "dynamicTriggerPathList": [],
+   "flexGrow": 3,
+   "elevatedBackground": true,
+   "layout": [
+    {
+     "layoutId": "LZ3",
+     "layoutType": "ZONE",
+     "isContainer": true,
+     "isDropTarget": true,
+     "isPermanent": true,
+     "layoutStyle": {
+      "border": "none",
+      "height": "100%"
+     },
+     "layout": []
+    }
+   ]
+  },
+  "Z4": {
+   "widgetId": "Z4",
+   "widgetName": "Zone4",
+   "type": "ZONE_WIDGET",
+   "parentId": "S",
+   "children": [],
+   "dynamicBindingPathList": [],
+   "dynamicTriggerPathList": [],
+   "flexGrow": 3,
+   "elevatedBackground": true,
+   "layout": [
+    {
+     "layoutId": "LZ4",
+     "layoutType": "ZONE",
+     "isContainer": true,
+     "isDropTarget": true,
+     "isPermanent": true,
+     "layoutStyle": {
+      "border": "none",
+      "height": "100%"
+     },
+     "layout": []
+    }
+   ]
+  }
+ }
+}

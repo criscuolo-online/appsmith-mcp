@@ -1,5 +1,9 @@
 (() => {
+    /*@include _workflow_context*/
     const out = [];
+    // In a workflow, Main.executeWorkflow is the entry point: an edit must not remove it.
+    const state = window.__store.getState();
+    const workflow = (state.entities.workflows || {})[workflowEditorId(state)] || {};
     for (const e of EDITS) {
         const r = { target_id: e.target_id };
         if (!e.old) { out.push({ ...r, error: "`old` is empty" }); continue; }
@@ -26,6 +30,11 @@
         const updated = e.replace_all
             ? source.split(e.old).join(e.new)
             : source.slice(0, source.indexOf(e.old)) + e.new + source.slice(source.indexOf(e.old) + e.old.length);
+
+        if (workflow.mainJsObjectId === e.target_id && !/\bexecuteWorkflow\s*(\(|:)/.test(updated)) {
+            out.push({ ...r, error: "Main must define executeWorkflow(data): it is the workflow's entry point" });
+            continue;
+        }
 
         window.__store.dispatch({
             type: "UPDATE_JS_ACTION_BODY_INIT",

@@ -4,5 +4,8 @@ __pycache__/
 dist/
 *.egg-info/
 .claude/
-
+.env
+.env.*
 .firefox-profiles/
+!.env.example
+src/appsmith_mcp/widget_props.local.json

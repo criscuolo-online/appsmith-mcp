@@ -339,7 +339,7 @@ class AnvilAddWidgetsToolTests(unittest.TestCase):
         self.assertTrue(out[0]["persisted"])
 
     def test_anvil_add_reports_unconfirmed_save(self):
-        client = self._use(_anvil_seed(_tree("empty_page"), serveLiveDsl=False))
+        self._use(_anvil_seed(_tree("empty_page"), serveLiveDsl=False))
         out = asyncio.run(server.add_widgets([{"widget_type": "WDS_BUTTON_WIDGET"}]))
         self.assertFalse(out[0]["persisted"])
         self.assertIn("not confirmed", out[0]["error"])

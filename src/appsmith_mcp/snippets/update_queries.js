@@ -1,35 +1,29 @@
 (async () => {
+    // Constants: UPDATES, REFETCH_WAIT_MS. Each action_config is a PATCH, merged here into the
+    // stored configuration: what the tools show has its secrets replaced, so it must never be
+    // what gets written back.
+    const store = window.__store;
     /*@include _xsrf*/
     /*@include _workflow_context*/
     /*@include _workflow_autorun*/
-    // Recompute the action's dynamicBindingPathList from the FINAL actionConfiguration so {{...}}
-    // in path/body/headers/queryParameters are actually evaluated (Appsmith stores these dotted
-    // paths relative to actionConfiguration, e.g. "path", "body", "headers[1].value"). This also
-    // repairs queries created without binding paths (dynamicBindingPathList: []).
-    const bindRe = /\{\{[\s\S]*?\}\}/;
-    const collectBindings = (val, prefix, out) => {
-        if (typeof val === "string") { if (bindRe.test(val)) out.push(prefix); return; }
-        if (Array.isArray(val)) { val.forEach((v, i) => collectBindings(v, `${prefix}[${i}]`, out)); return; }
-        if (val && typeof val === "object") { for (const [k, v] of Object.entries(val)) collectBindings(v, prefix ? `${prefix}.${k}` : k, out); return; }
-    };
-    const bindingPaths = (actionConfig, extra) => {
-        const keys = [];
-        collectBindings(actionConfig, "", keys);
-        // Extra paths may come as "body" or {key: "body"} (the server's query policy sends the latter).
-        for (const e of (extra || [])) {
-            const k = (e && typeof e === "object") ? e.key : e;
-            if (typeof k === "string" && k && !keys.includes(k)) keys.push(k);
-        }
-        return keys.map(key => ({ key }));
-    };
+    /*@include _action_save*/
+    /*@include _redact*/
     const out = [];
     for (const u of UPDATES) {
-        const action = (window.__store.getState().entities.actions || []).find(a => a.config?.id === u.query_id);
-        if (!action) { out.push({ error: `query ${u.query_id} not found`, queryId: u.query_id }); continue; }
-        const merged = { ...action.config };
+        const current = actionConfigOf(u.query_id);
+        if (!current) { out.push({ error: `query ${u.query_id} not found`, queryId: u.query_id }); continue; }
+        const merged = { ...current };
         if (u.name) merged.name = u.name;
-        if (u.action_config && Object.keys(u.action_config).length) {
-            merged.actionConfiguration = { ...action.config.actionConfiguration, ...u.action_config };
+        const stored = current.actionConfiguration || {};
+        const patch = u.action_config || {};
+        merged.actionConfiguration = { ...stored, ...patch };
+        if (u.json_body) {
+            // The body became JSON: say so in the headers and in the body tab, keeping the rest.
+            const isContentType = h => String(h?.key || "").trim().toLowerCase() === "content-type";
+            const rows = patch.headers || (stored.headers || []).filter(h => !isContentType(h));
+            merged.actionConfiguration.headers = rows.some(isContentType) ? rows
+                : [{ key: "Content-Type", value: "application/json" }, ...rows];
+            merged.actionConfiguration.formData = { ...stored.formData, apiContentType: "application/json", ...patch.formData };
         }
         if (u.run_behaviour) merged.runBehaviour = u.run_behaviour;
         const autoRun = workflowAutoRunRefusal(merged, merged.runBehaviour);
@@ -37,9 +31,9 @@
         if (u.datasource_id) {
             // Point the query at a saved datasource (same as picking it in the editor's URL
             // dropdown): the query then inherits the datasource's base URL + headers.
-            const ds = (window.__store.getState().entities.datasources?.list || []).find(d => d.id === u.datasource_id);
+            const ds = (store.getState().entities.datasources?.list || []).find(d => d.id === u.datasource_id);
             if (!ds) { out.push({ error: `datasource ${u.datasource_id} not found`, queryId: u.query_id }); continue; }
-            if (ds.pluginId !== action.config.pluginId) { out.push({ error: `datasource ${ds.name} uses another plugin`, queryId: u.query_id }); continue; }
+            if (ds.pluginId !== current.pluginId) { out.push({ error: `datasource ${ds.name} uses another plugin`, queryId: u.query_id }); continue; }
             merged.datasource = { id: ds.id, name: ds.name, pluginId: ds.pluginId, workspaceId: ds.workspaceId };
         }
         merged.dynamicBindingPathList = bindingPaths(merged.actionConfiguration, u.dynamic_binding_paths);
@@ -54,17 +48,9 @@
             out.push({ error: j.responseMeta?.error?.message || 'update failed', status: r.status, queryId: u.query_id });
             continue;
         }
-        out.push({ id: j.data?.id, name: j.data?.name, actionConfiguration: j.data?.actionConfiguration });
+        out.push({ id: u.query_id, name: j.data?.name, actionConfiguration: redactAction(j.data?.actionConfiguration) });
     }
-    const applicationId = window.__store.getState().ui.applications?.currentApplication?.id;
-    const currentModuleId = window.__store.getState().ui.editor?.currentModuleId;
-    const currentWorkflowId = workflowEditorId(window.__store.getState());
-    if (currentModuleId) {
-        window.__store.dispatch({ type: "FETCH_MODULE_ENTITIES_INIT", payload: { moduleId: currentModuleId } });
-    } else if (currentWorkflowId) {
-        window.__store.dispatch({ type: "FETCH_WORKFLOW_ACTIONS_INIT", payload: { workflowId: currentWorkflowId } });
-    } else if (applicationId) {
-        window.__store.dispatch({ type: "FETCH_ACTIONS_INIT", payload: { applicationId } });
-    }
+    const stale = await refetchActions(out.filter(r => !r.error).map(r => r.id));
+    for (const r of out) if (stale.includes(r.id)) (r.warnings = r.warnings || []).push(STALE_QUERY);
     return out;
 })()

@@ -1,5 +1,6 @@
 (() => {
     const s = window.__store.getState();
+    /*@include _redact*/
 
     // `sections` scopes the heavy verbose payload so it does not blow the token limit on a
     // large app. When a non-empty SECTIONS list is injected, only those sections are
@@ -53,13 +54,13 @@
 
     const datasources = want("datasources") ? (s.entities.datasources?.list || []).map(d => ({
         id: d.id, name: d.name, pluginId: d.pluginId, workspaceId: d.workspaceId,
-        datasourceStorages: d.datasourceStorages,
+        datasourceStorages: redact(d.datasourceStorages),
     })) : undefined;
 
     const queries = want("queries") ? (s.entities.actions || []).map(a => ({
         id: a.config?.id, name: a.config?.name, pageId: a.config?.pageId,
         pluginId: a.config?.pluginId, datasourceId: a.config?.datasource?.id,
-        actionConfiguration: a.config?.actionConfiguration,
+        actionConfiguration: redactAction(a.config?.actionConfiguration),
         runBehaviour: a.config?.runBehaviour,
     })) : undefined;
 
@@ -82,7 +83,7 @@
         ...((s.entities.datasources?.list || []).map(d => d.name)),
     ].filter(Boolean));
     const connections = [];
-    const getAtPath = (obj, path) => path.split('.').reduce((o, k) => (o == null ? o : o[k]), obj);
+    const getAtPath = (obj, path) => path.replace(/\[(\d+)\]/g, '.$1').split('.').reduce((o, k) => (o == null ? o : o[k]), obj);
     for (const w of (wantConnections ? Object.values(cw) : [])) {
         const paths = w.dynamicBindingPathList || [];
         for (const p of paths) {

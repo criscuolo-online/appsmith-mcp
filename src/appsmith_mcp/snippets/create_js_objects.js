@@ -31,13 +31,16 @@
             });
             const j = await r.json();
             if (!j.responseMeta?.success) { out.push({ name: o.name, error: j.responseMeta?.error?.message || 'create failed', status: r.status }); continue; }
-            out.push({ name: o.name, ...(moduleId ? { moduleId } : { workflowId }), functionNames: o.function_names, id: j.data?.id || null });
+            out.push({ name: o.name, ...(moduleId ? { moduleId } : { workflowId }), functionNames: o.function_names, id: j.data?.id || null,
+                ...(j.data?.id ? {} : { error: "the server returned no id for the new JS object" }) });
         }
         store.dispatch(moduleId ? { type: "FETCH_MODULE_ENTITIES_INIT", payload: { moduleId } }
             : { type: "FETCH_WORKFLOW_JS_ACTIONS_INIT", payload: { workflowId } });
         return out;
     }
 
+    const openPage = () => store.getState().entities.pageList?.currentPageId;
+    const here = openPage();
     const before = new Set((store.getState().entities.jsActions || []).map(j => j.config?.id));
     const requested = [];
     for (const o of OBJECTS) {
@@ -70,7 +73,7 @@
     const wanted = new Set(OBJECTS.map(o => o.name));
     const found = {};
     const start = Date.now();
-    while (Date.now() - start < 8000 && Object.keys(found).length < OBJECTS.length) {
+    while (Date.now() - start < WAIT_MS && Object.keys(found).length < OBJECTS.length) {
         for (const j of (store.getState().entities.jsActions || [])) {
             const c = j.config || {};
             if (!before.has(c.id) && wanted.has(c.name) && !found[c.name]) found[c.name] = c.id;
@@ -79,5 +82,14 @@
         await new Promise(r => setTimeout(r, 200));
     }
 
-    return requested.map(o => ({ dispatched: true, name: o.name, pageId: o.pageId, functionNames: o.functionNames, id: found[o.name] || null }));
+    // The editor opens what it creates, so an object of another page takes it there, and the next
+    // write would land on that page.
+    if (requested.some(o => found[o.name] && o.pageId !== here)) {
+        for (const end = Date.now() + 3000; Date.now() < end && openPage() === here;) await new Promise(r => setTimeout(r, 100));
+    }
+    const moved = openPage() !== here
+        ? { warning: `the editor is now on page ${openPage()}: switch_page(${here}) before writing to the previous page` } : {};
+
+    return requested.map(o => ({ dispatched: true, name: o.name, pageId: o.pageId, functionNames: o.functionNames, id: found[o.name] || null, ...moved,
+        ...(found[o.name] ? {} : { error: "the JS object did not appear: the name may be taken or invalid (see get_logs)" }) }));
 })()

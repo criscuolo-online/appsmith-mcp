@@ -14,6 +14,21 @@
 // Returns { persisted:true, ... } once saved, else { persisted:false, status?, error }.
 async ({ overrides = {}, removedIds = [] } = {}) => {
     const store = window.__store;
+    // A dotted override ("primaryColumns.nome.label") changes that nested value; spread as it is
+    // it would become a property literally called that.
+    const withOverride = (node, props) => {
+        const out = { ...node };
+        for (const [key, value] of Object.entries(props || {})) {
+            const path = key.replace(/\[(\d+)\]/g, ".$1").split(".");
+            let at = out;
+            for (const k of path.slice(0, -1)) {
+                at[k] = Array.isArray(at[k]) ? [...at[k]] : { ...(at[k] || {}) };
+                at = at[k];
+            }
+            at[path[path.length - 1]] = value;
+        }
+        return out;
+    };
     const state = store.getState();
     const cw = state.entities.canvasWidgets || {};
     const moduleId = state.ui.editor?.currentModuleId;
@@ -48,7 +63,7 @@ async ({ overrides = {}, removedIds = [] } = {}) => {
         const widgets = {};
         for (const [id, w] of Object.entries(cw)) {
             if (removed.has(id)) continue;
-            const node = { ...w, ...(overrides[id] || {}) };
+            const node = withOverride(w, overrides[id]);
             if (Array.isArray(node.children)) node.children = node.children.filter(cid => !removed.has(cid));
             widgets[id] = node;
         }
@@ -58,9 +73,10 @@ async ({ overrides = {}, removedIds = [] } = {}) => {
         // Compare plain values only: the editor may legitimately reshape objects on save (a table
         // recalculates its columns from the data, for instance).
         const plain = v => v === null || ["string", "number", "boolean"].includes(typeof v);
+        const at = (n, key) => key.replace(/\[(\d+)\]/g, ".$1").split(".").reduce((o, k) => (o == null ? o : o[k]), n);
         const landed = dsl => Object.entries(overrides).every(([id, props]) => {
             const n = find(dsl, id);
-            return n && Object.entries(props).every(([k, v]) => !plain(v) || same(n[k], v));
+            return n && Object.entries(props).every(([k, v]) => !plain(v) || k === "columnUpdatedAt" || same(at(n, k), v));
         }) && [...removed].every(id => !find(dsl, id));
         store.dispatch({ type: "UPDATE_LAYOUT", payload: { widgets } });
         const start = Date.now();
@@ -78,7 +94,7 @@ async ({ overrides = {}, removedIds = [] } = {}) => {
         if (!src) return null;
         // Override wins over the stored node; an override may itself supply a new `children` array
         // (e.g. reparent), so read children off the merged node, then filter out removed ids.
-        const node = { ...src, ...(overrides[id] || {}) };
+        const node = withOverride(src, overrides[id]);
         const kids = Array.isArray(node.children) ? node.children : null;
         if (kids) {
             node.children = kids.filter(cid => !removed.has(cid)).map(build).filter(x => x !== null);
@@ -87,6 +103,30 @@ async ({ overrides = {}, removedIds = [] } = {}) => {
     };
     const tree = build("0");
     if (!tree) return { persisted: false, error: "could not build DSL tree from canvasWidgets" };
+
+    // An editor that has not finished loading the page holds only part of its widgets, and saving
+    // that would erase the rest. So a save that drops, unasked, most of what the server has is
+    // refused. The first save of a page in this tab always compares; after that, only one that
+    // shrinks the page this tab last saved.
+    const idsOf = (n, acc = new Set()) => { if (n) { acc.add(n.widgetId); (n.children || []).forEach(c => idsOf(c, acc)); } return acc; };
+    const next = idsOf(tree);
+    const known = window.__mcpSavedPage;
+    if (!known || known.pid !== pid || next.size < known.size / 2) {
+        let saved = null;
+        try {
+            const r = await fetch("/api/v1/pages/" + pid + "?applicationId=" + appId, { credentials: "include", headers: { "Accept": "application/json" } });
+            saved = (await r.json()).data?.layouts?.[0]?.dsl;
+        } catch (e) { /* no copy to compare with: save as asked */ }
+        const lost = (n, gone) => {
+            if (!n) return 0;
+            const asked = gone || removed.has(n.widgetId);
+            return (asked || next.has(n.widgetId) ? 0 : 1) + (n.children || []).reduce((sum, c) => sum + lost(c, asked), 0);
+        };
+        const missing = lost(saved, false), total = idsOf(saved).size;
+        if (missing >= 10 && missing > total / 2) {
+            return { persisted: false, error: "refused: the server has " + total + " widgets on this page and the open editor is missing " + missing + " of them; saving now would erase those — refresh_page, check list_widgets and retry" };
+        }
+    }
 
     const url = "/api/v1/layouts/" + layoutId + "/pages/" + pid + "?applicationId=" + appId;
     try {
@@ -97,7 +137,10 @@ async ({ overrides = {}, removedIds = [] } = {}) => {
             body: JSON.stringify({ dsl: tree }),
         });
         const ok = r.status >= 200 && r.status < 300;
-        if (ok) return { persisted: true, status: r.status, pageId: pid };
+        if (ok) {
+            window.__mcpSavedPage = { pid, size: next.size };
+            return { persisted: true, status: r.status, pageId: pid };
+        }
         let errText = null;
         try { errText = (await r.text()).slice(0, 300); } catch (e) {}
         return { persisted: false, status: r.status, error: "save failed: HTTP " + r.status + (errText ? " " + errText : "") };

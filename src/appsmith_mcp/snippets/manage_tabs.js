@@ -1,70 +1,89 @@
 (async () => {
-    const cw = window.__store.getState().entities.canvasWidgets || {};
-    const w = cw[WIDGET_ID];
+    const store = window.__store;
+    const cw = () => store.getState().entities.canvasWidgets || {};
+    const w = cw()[WIDGET_ID];
     if (!w) return { error: `widget ${WIDGET_ID} not found` };
     if (w.type !== "TABS_WIDGET") return { error: `widget is ${w.type}, not TABS_WIDGET` };
+    const tabsObj = () => (cw()[WIDGET_ID] || {}).tabsObj || {};
+    const ordered = () => Object.values(tabsObj()).sort((a, b) => a.index - b.index);
+    const waitFor = async (pred) => {
+        for (const end = Date.now() + 3000; Date.now() < end;) {
+            if (pred()) return true;
+            await new Promise(r => setTimeout(r, 50));
+        }
+        return !!pred();
+    };
 
+    const before = ordered().map(t => t.label);
     const result = { added: [], removed: [], reordered: false };
+    const errors = [];
+    const removedIds = [];  // the tabs' canvases and everything in them: a loss asked for
+    const subtree = id => [id, ...((cw()[id] || {}).children || []).flatMap(subtree)];
 
-    if (Array.isArray(REMOVE) && REMOVE.length) {
-        const tabs = w.tabsObj || {};
-        for (const tabId of REMOVE) {
-            const t = tabs[tabId];
-            if (!t) continue;
-            window.__store.dispatch({
-                type: "WIDGET_DELETE_TAB_CHILD",
-                payload: { id: t.id, index: t.index, isVisible: t.isVisible, label: t.label, widgetId: WIDGET_ID },
+    for (const tabId of REMOVE) {
+        const tab = tabsObj()[tabId];
+        if (!tab) { errors.push(`tab ${tabId} not found`); continue; }
+        // The editor silently ignores deleting the only tab left.
+        if (ordered().length === 1) { errors.push(`tab ${tabId} is the last tab, which cannot be removed`); continue; }
+        // The saga looks the tab up by its CANVAS id and drops the entry at this POSITION of the
+        // ordered tabs (not the stored `index`, which may have holes).
+        const content = subtree(tab.widgetId);
+        store.dispatch({
+            type: "WIDGET_DELETE_TAB_CHILD",
+            payload: { id: tab.id, index: ordered().findIndex(t => t.id === tabId), isVisible: tab.isVisible,
+                       label: tab.label, widgetId: tab.widgetId },
+        });
+        if (await waitFor(() => !tabsObj()[tabId] && !cw()[tab.widgetId])) { result.removed.push(tabId); removedIds.push(...content); }
+        else errors.push(`the editor did not remove tab ${tabId}`);
+    }
+
+    for (const tab of ADD) {
+        // The saga generates the id, label, and child Canvas: the new tab is the one not there before.
+        const known = new Set(Object.keys(tabsObj()));
+        const added = () => Object.keys(tabsObj()).find(id => !known.has(id));
+        store.dispatch({ type: "WIDGET_ADD_NEW_TAB_CHILD", payload: { widgetId: WIDGET_ID } });
+        if (!await waitFor(added)) { errors.push(`the editor did not add tab ${tab.label || ""}`.trim()); continue; }
+        const id = added();
+        if (tab.label) {
+            const now = tabsObj();
+            store.dispatch({
+                type: "BATCH_UPDATE_WIDGET_PROPERTY",
+                payload: { widgetId: WIDGET_ID, updates: { modify: { tabsObj: { ...now, [id]: { ...now[id], label: tab.label } } } } },
             });
-            result.removed.push(tabId);
         }
+        result.added.push({ id, label: tab.label || tabsObj()[id].label });
     }
 
-    if (Array.isArray(ADD) && ADD.length) {
-        for (const tab of ADD) {
-            // The saga generates the id, label, and child Canvas. Capture which tab is new
-            // by snapshotting before/after.
-            const before = new Set(Object.keys((window.__store.getState().entities.canvasWidgets[WIDGET_ID] || {}).tabsObj || {}));
-            window.__store.dispatch({ type: "WIDGET_ADD_NEW_TAB_CHILD", payload: { widgetId: WIDGET_ID } });
-            const after = (window.__store.getState().entities.canvasWidgets[WIDGET_ID] || {}).tabsObj || {};
-            const newId = Object.keys(after).find(id => !before.has(id));
-            if (newId && tab.label) {
-                const updated = { ...after, [newId]: { ...after[newId], label: tab.label } };
-                window.__store.dispatch({
-                    type: "BATCH_UPDATE_WIDGET_PROPERTY",
-                    payload: { widgetId: WIDGET_ID, updates: { modify: { tabsObj: updated } } },
-                });
-            }
-            result.added.push({ id: newId, label: tab.label || (after[newId] && after[newId].label) });
-        }
-    }
-
-    if (Array.isArray(REORDER) && REORDER.length) {
-        const current = (window.__store.getState().entities.canvasWidgets[WIDGET_ID] || {}).tabsObj || {};
-        const next = { ...current };
-        REORDER.forEach((tabId, idx) => { if (next[tabId]) next[tabId] = { ...next[tabId], index: idx }; });
-        // Anyone not in REORDER goes after, preserving original order
-        const seen = new Set(REORDER);
-        let nextIdx = REORDER.length;
-        for (const id of Object.keys(next)) {
-            if (!seen.has(id)) next[id] = { ...next[id], index: nextIdx++ };
-        }
-        window.__store.dispatch({
+    if (REORDER.length) {
+        // Anyone not in REORDER goes after, preserving the original order.
+        const listed = REORDER.filter(id => tabsObj()[id]);
+        const order = [...listed, ...ordered().map(t => t.id).filter(id => !listed.includes(id))];
+        store.dispatch({
             type: "BATCH_UPDATE_WIDGET_PROPERTY",
-            payload: { widgetId: WIDGET_ID, updates: { modify: { tabsObj: next } } },
+            payload: { widgetId: WIDGET_ID, updates: { modify: {
+                tabsObj: Object.fromEntries(order.map((id, index) => [id, { ...tabsObj()[id], index }])) } } },
         });
         result.reordered = true;
     }
 
+    // `defaultTab` holds a label: left on a tab that was removed, it puts the widget in error.
+    const labels = ordered().map(t => t.label);
+    if (result.removed.length && before.includes(w.defaultTab) && !labels.includes(w.defaultTab)) {
+        result.defaultTab = labels[0];
+        store.dispatch({ type: "BATCH_UPDATE_WIDGET_PROPERTY",
+            payload: { widgetId: WIDGET_ID, updates: { modify: { defaultTab: labels[0] } } } });
+    }
+
     // Tab add/remove/reorder all land in canvasWidgets (tabsObj + child canvases) before this
     // point; persist the whole tree via the shared layout PUT so the tabs survive a reload.
-    const p = await __persistLayout({});
-    const final = (window.__store.getState().entities.canvasWidgets[WIDGET_ID] || {}).tabsObj || {};
+    const p = await __persistLayout({ removedIds });
     const out = {
         widgetId: WIDGET_ID,
-        tabs: Object.values(final).sort((a, b) => a.index - b.index).map(t => ({ id: t.id, label: t.label, widgetId: t.widgetId, index: t.index })),
+        tabs: ordered().map(t => ({ id: t.id, label: t.label, widgetId: t.widgetId, index: t.index })),
         ...result,
     };
     if (p.persisted) out.persisted = true;
-    else out.error = p.error || ("save failed: HTTP " + p.status);
+    else errors.push(p.error || ("save failed: HTTP " + p.status));
+    if (errors.length) out.error = errors.join("; ");
     return out;
 })()

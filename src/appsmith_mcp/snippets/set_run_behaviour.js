@@ -8,6 +8,7 @@
     const state = store.getState();
     /*@include _xsrf*/
     /*@include _workflow_autorun*/
+    /*@include _find_entity*/
     const actions = state.entities.actions || [];
     const collections = state.entities.jsActions || [];
     const moduleId = state.ui.editor?.currentModuleId;
@@ -15,15 +16,17 @@
 
     const resolve = item => {
         if (item.query) {
-            const a = actions.find(x => x.config && (x.config.id === item.query || x.config.name === item.query));
-            return a ? { id: a.config.id, target: a.config.name, live: a.config } : { error: `query ${item.query} not found in this ${moduleId ? "module" : "page"}` };
+            const found = findEntity(actions, item.query);
+            return found.config ? { id: found.config.id, target: found.config.name, live: found.config }
+                : { error: notHere("query", item.query, found) };
         }
         if (item.js_object) {
-            const c = collections.find(x => x.config && (x.config.id === item.js_object || x.config.name === item.js_object));
-            if (!c) return { error: `JS object ${item.js_object} not found in this ${moduleId ? "module" : "page"}` };
-            const f = (c.config.actions || []).find(x => x.name === item.function || x.id === item.function);
-            if (!f) return { error: `function ${item.function} not found in ${c.config.name} (functions: ${(c.config.actions || []).map(x => x.name).join(", ")})` };
-            return { id: f.id, target: `${c.config.name}.${f.name}`, live: f };
+            const found = findEntity(collections, item.js_object);
+            const c = found.config;
+            if (!c) return { error: notHere("JS object", item.js_object, found) };
+            const f = (c.actions || []).find(x => x.name === item.function || x.id === item.function);
+            if (!f) return { error: `function ${item.function} not found in ${c.name} (functions: ${(c.actions || []).map(x => x.name).join(", ")})` };
+            return { id: f.id, target: `${c.name}.${f.name}`, live: f };
         }
         return { error: "pass query=<name|id> or js_object=<name|id> + function=<name>" };
     };

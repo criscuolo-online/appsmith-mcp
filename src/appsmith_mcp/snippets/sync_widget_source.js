@@ -9,7 +9,7 @@
         if (!w) { out.push({ widget_id: u.widget_id, error: "widget not found on the current page. Only the loaded page is reachable — switch_page to the page that owns this widget and retry." }); continue; }
         // Guard set_custom_widget_code (which passes a real srcDoc) against a wrong widget type —
         // the internal flush callers pass no srcDoc and are unaffected.
-        if (u.srcDoc && Object.keys(u.srcDoc).length && w.type !== "CUSTOM_WIDGET") {
+        if (u.srcDoc && Object.keys(u.srcDoc).length && !/^(WDS_)?CUSTOM_WIDGET$/.test(w.type)) {
             out.push({ widget_id: u.widget_id, error: `widget is ${w.type}, not a CUSTOM_WIDGET` });
             continue;
         }

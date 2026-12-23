@@ -50,7 +50,7 @@ class ServerExecutionGuardTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result[0]["id"], "write-query")
         self.assertFalse(result[0]["ok"])
         self.assertTrue(result[0]["blocked"])
-        self.assertIn("somente leitura", result[0]["error"])
+        self.assertIn("read-only policy", result[0]["error"])
         self.assertEqual(result[1], read_result)
         self.assertEqual(self.run_snippet_mock.await_count, 2)
         execution_call = self.run_snippet_mock.await_args_list[1]
@@ -89,8 +89,7 @@ class ServerExecutionGuardTests(unittest.IsolatedAsyncioTestCase):
                     "ok": False,
                     "blocked": True,
                     "error": (
-                        "Execução bloqueada: funções JavaScript podem produzir "
-                        "efeitos colaterais."
+                        "Execution blocked: JavaScript functions can have side effects."
                     ),
                 }
             ],
@@ -106,8 +105,8 @@ class ServerExecutionGuardTests(unittest.IsolatedAsyncioTestCase):
                 "ok": False,
                 "blocked": True,
                 "error": (
-                    "Execução bloqueada: JavaScript arbitrário pode contornar "
-                    "a política somente leitura."
+                    "Execution blocked: arbitrary JavaScript could bypass "
+                    "the read-only policy."
                 ),
             },
         )
@@ -141,7 +140,7 @@ class ServerExecutionGuardTests(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_create_queries_rejects_literal_secret_before_browser_call(self):
-        with self.assertRaisesRegex(ValueError, "header sensível"):
+        with self.assertRaisesRegex(ValueError, "sensitive header"):
             await server.create_queries(
                 [
                     {
@@ -158,43 +157,17 @@ class ServerExecutionGuardTests(unittest.IsolatedAsyncioTestCase):
 
         self.run_snippet_mock.assert_not_awaited()
 
-    async def test_update_queries_rebuilds_binding_paths_from_merged_config(self):
-        existing = [
-            {
-                "id": "query-1",
-                "name": "Buscar_cliente",
-                "actionConfiguration": {
-                    "path": "/clientes/{{ appsmith.store.id }}",
-                    "headers": [{"key": "Accept", "value": "application/json"}],
-                },
-            }
-        ]
-        self.run_snippet_mock.side_effect = [existing, [{"id": "query-1"}]]
+    async def test_update_queries_sends_only_the_patch(self):
+        # The browser merges it into the stored configuration (tests/test_write_integrity.py): the
+        # copy the tools read has its secrets replaced and must never be written back.
+        self.run_snippet_mock.return_value = [{"id": "query-1"}]
+        patch = {"body": "{{ JSON.stringify(inp.text) }}"}
 
-        await server.update_queries(
-            [
-                {
-                    "query_id": "query-1",
-                    "action_config": {"body": "{{ JSON.stringify(inp.text) }}"},
-                }
-            ]
-        )
+        await server.update_queries([{"query_id": "query-1", "action_config": patch}])
 
-        sent = self.run_snippet_mock.await_args_list[1].kwargs["json_constants"][
-            "UPDATES"
-        ]
-        self.assertEqual(
-            sent[0]["action_config"],
-            {
-                "path": "/clientes/{{ appsmith.store.id }}",
-                "headers": [{"key": "Accept", "value": "application/json"}],
-                "body": "{{ JSON.stringify(inp.text) }}",
-            },
-        )
-        self.assertEqual(
-            sent[0]["dynamic_binding_paths"],
-            [{"key": "path"}, {"key": "body"}],
-        )
+        self.run_snippet_mock.assert_awaited_once()
+        sent = self.run_snippet_mock.await_args.kwargs["json_constants"]["UPDATES"]
+        self.assertEqual(sent, [{"query_id": "query-1", "action_config": patch}])
 
     async def test_get_store_uses_read_only_inspection_snippet(self):
         self.run_snippet_mock.return_value = {"store": {"filial": "001"}}
@@ -208,7 +181,7 @@ class ServerExecutionGuardTests(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_eval_value_uses_read_only_inspection_snippet(self):
-        self.run_snippet_mock.return_value = {"found": True, "value": 7}
+        self.run_snippet_mock.return_value = [{"found": True, "value": 7}]
 
         result = await server.eval_value("Tabela1.selectedRow.id")
 
@@ -217,9 +190,15 @@ class ServerExecutionGuardTests(unittest.IsolatedAsyncioTestCase):
             self.run_snippet_mock.await_args.kwargs["json_constants"],
             {
                 "MODE": "eval_value",
-                "ARG": {"path": "Tabela1.selectedRow.id"},
+                "ARG": {"paths": ["Tabela1.selectedRow.id"]},
             },
         )
+
+    async def test_eval_value_reads_a_list_in_one_call(self):
+        self.run_snippet_mock.return_value = [{"found": True, "value": 7}, {"found": False}]
+
+        self.assertEqual(await server.eval_value(["a.b", "c.d"]), {"a.b": 7, "c.d": None})
+        self.run_snippet_mock.assert_awaited_once()
 
     async def test_list_children_uses_read_only_inspection_snippet(self):
         self.run_snippet_mock.return_value = [{"id": "child-1"}]

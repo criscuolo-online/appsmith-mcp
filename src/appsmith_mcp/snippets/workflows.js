@@ -4,7 +4,7 @@
     const state = window.__store && window.__store.getState();
     /*@include _xsrf*/
     /*@include _rest_api*/
-    /*@include _redact_action*/
+    /*@include _redact*/
     /*@include _workflow_context*/
     const flags = { ...(state?.ui?.users?.featureFlag?.data || {}), ...(state?.ui?.users?.featureFlag?.overriddenFlags || {}) };
     if (flags.release_workflows_enabled === false) {
@@ -67,7 +67,7 @@
                 id: a.id, name: a.name, pluginId: a.pluginId, pluginType: a.pluginType,
                 pluginPackageName: a.pluginPackageName || pkg(a.pluginId),
                 datasourceId: a.datasource && a.datasource.id, datasourceName: a.datasource && a.datasource.name,
-                actionConfiguration: redactLiteralHeaders(a.actionConfiguration),
+                actionConfiguration: redactAction(a.actionConfiguration),
                 updatedAt: a.updatedAt || null,
             })),
             ...(unread.length ? { warning: `could not read all entities (${unread.join("; ")})` } : {}),
@@ -369,7 +369,7 @@
             : v && typeof v === "object" ? Object.fromEntries(Object.entries(v).map(([k, x]) =>
                 [k, SECRET_KEY.test(k) && x != null && typeof x !== "boolean" ? "[REDACTED]" : redactSecrets(x)]))
             : v;
-        return redactSecrets(redactLiteralHeaders(j.responseMeta && j.data ? j.data : j));
+        return redactSecrets(redactAction(j.responseMeta && j.data ? j.data : j));
     }
 
     if (OP === "import") {

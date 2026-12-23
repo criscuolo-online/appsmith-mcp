@@ -20,5 +20,6 @@
     }
     store.dispatch({ type: "UPDATE_APP_STORE", payload: cur });
     try { localStorage.setItem(persistKey, JSON.stringify(ls)); } catch (e) {}
-    return { applied, store: cur };
+    // Names only: the other values may be session tokens.
+    return { applied, keys: Object.keys(cur) };
 })()

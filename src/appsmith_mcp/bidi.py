@@ -3,8 +3,11 @@ import json
 
 import websockets
 
-from appsmith_mcp.config import BIDI_PORT, BIDI_WS_URL
+from appsmith_mcp.config import BIDI_WS_URL
 from appsmith_mcp.snippets import SAVE_WAIT_JS
+
+# How long one command may take before the tool gives up on it, in seconds.
+DEFAULT_TIMEOUT = 60
 
 
 def build_snippet_script(snippet, json_constants=None, js_helpers=None, wait_for_save=False):
@@ -33,9 +36,14 @@ class BiDiClient:
         self.next_id = 1
         self.lock = asyncio.Lock()
 
-    async def connect(self):
+    async def connect(self) -> bool:
+        """Attach to the Appsmith tab. Returns whether it attached now (a page to bootstrap) rather
+        than being attached already."""
         if self.ws is not None and self.session_id is not None:
-            return
+            if self.context_id is not None:
+                return False
+            await self._attach()
+            return True
         try:
             self.ws = await websockets.connect(BIDI_WS_URL, max_size=None)
         except OSError as e:
@@ -56,11 +64,7 @@ class BiDiClient:
             # a Windows kill), the slot leaks and session.new fails here — and we can't end the
             # orphan from this connection. Turn the cryptic BiDi error into actionable guidance.
             if "Maximum number of active sessions" in str(e) or "session not created" in str(e):
-                try:
-                    await self.ws.close()
-                except Exception:
-                    pass
-                self.ws = None
+                await self.close()
                 raise RuntimeError(
                     "Firefox already has an active BiDi session from a previous MCP run "
                     "(only one is allowed). Close and relaunch Firefox — e.g. "
@@ -69,6 +73,10 @@ class BiDiClient:
                 ) from e
             raise
         self.session_id = result.get("sessionId")
+        await self._attach()
+        return True
+
+    async def _attach(self):
         tree = await self._send("browsingContext.getTree", {})
         self.context_id = self._pick_editor_context(tree.get("contexts", []))
 
@@ -92,36 +100,23 @@ class BiDiClient:
 
         return max(contexts, key=score)["context"]
 
-    async def reset(self):
-        if self.ws is not None:
-            # End the session before dropping the socket. Closing the websocket alone can
-            # leave Firefox holding the session, and since it only allows one at a time
-            # every later reconnect then fails with "Maximum number of active sessions".
-            if self.session_id is not None:
-                try:
-                    await asyncio.wait_for(self._send("session.end", {}), timeout=3)
-                except Exception:
-                    pass
-            try:
-                await self.ws.close()
-            except Exception:
-                pass
-        self.ws = None
-        self.session_id = None
-        self.context_id = None
-        self.next_id = 1
-
     async def close(self):
-        """Cleanly end the BiDi session and close the websocket so Firefox frees the slot."""
-        if self.ws is not None:
+        """End the BiDi session and drop the socket. Closing the socket alone can leave Firefox
+        holding the session, and since it only allows one, every later connection then fails with
+        "Maximum number of active sessions"."""
+        ws, session_id = self.ws, self.session_id
+        steps = ([self._send("session.end", {})] if ws is not None and session_id is not None else []) \
+            + ([ws.close()] if ws is not None else [])
+        for step in steps:
             try:
-                await self._send("session.end", {})
+                await asyncio.wait_for(step, timeout=3)
             except Exception:
-                pass
-            try:
-                await self.ws.close()
-            except Exception:
-                pass
+                pass  # the browser may be gone already
+        self._forget()
+
+    reset = close
+
+    def _forget(self):
         self.ws = None
         self.session_id = None
         self.context_id = None
@@ -142,10 +137,11 @@ class BiDiClient:
 
     async def get_url(self):
         """Return the URL currently loaded in the attached browsing context."""
-        tree = await self._send("browsingContext.getTree", {})
+        tree = await self._send("browsingContext.getTree", {"root": self.context_id})
         return tree["contexts"][0].get("url")
 
-    async def run_snippet(self, snippet, json_constants=None, js_helpers=None, wait_for_save=False):
+    async def run_snippet(self, snippet, json_constants=None, js_helpers=None, wait_for_save=False,
+                          timeout=DEFAULT_TIMEOUT):
         """Run a fixed JS snippet. `json_constants` is a dict of name->python value;
         each value is JSON-serialized and injected as scoped consts. `js_helpers`
         is a dict of name->raw-JS-expression (e.g. a shared function); each is
@@ -155,7 +151,7 @@ class BiDiClient:
         settled so a follow-up call can't race a rollback. Both `json_constants`
         and `js_helpers` are fixed code authored in this repo — never accept
         snippets from tool input."""
-        return await self._evaluate(build_snippet_script(snippet, json_constants, js_helpers, wait_for_save))
+        return await self._evaluate(build_snippet_script(snippet, json_constants, js_helpers, wait_for_save), timeout)
 
     async def capture_screenshot(self, clip=None, origin=None):
         """Return a base64-encoded PNG of the attached browsing context. Reuses the single
@@ -170,15 +166,17 @@ class BiDiClient:
         try:
             result = await self._send("browsingContext.captureScreenshot", params)
         except RuntimeError as exc:
-            # `origin`/`clip` were added to captureScreenshot after the command shipped; fall
-            # back to the bare form on Firefox builds that reject them.
+            # Old Firefox builds reject `origin`/`clip`. A plain capture would show something
+            # else than what was asked for, so say it instead.
             if "invalid argument" not in str(exc) or len(params) == 1:
                 raise
-            result = await self._send("browsingContext.captureScreenshot",
-                                      {"context": self.context_id})
+            raise RuntimeError(
+                "Firefox refused to capture only that area or the whole page; capture the visible "
+                f"part instead (capture_screenshot with scroll_to, or no arguments). ({exc})"
+            ) from exc
         return result.get("data")
 
-    async def _send(self, method, params, timeout=60):
+    async def _send(self, method, params, timeout=DEFAULT_TIMEOUT):
         async with self.lock:
             if self.ws is None:
                 raise ConnectionError("not connected to Firefox")
@@ -193,39 +191,55 @@ class BiDiClient:
                     msg = json.loads(await asyncio.wait_for(self.ws.recv(), timeout=timeout))
                     if msg.get("id") == cmd_id:
                         if msg.get("type") == "error":
+                            if msg.get("error") == "no such frame":
+                                # The attached tab was closed: the next call attaches to another one.
+                                self.context_id = None
                             raise RuntimeError(f"BiDi error: {msg}")
                         return msg.get("result", {})
+            except asyncio.TimeoutError as exc:
+                raise TimeoutError(
+                    f"the Appsmith editor did not answer `{method}` within {timeout:.0f}s. A write may still "
+                    "be landing: re-read the state before retrying."
+                ) from exc
             except websockets.ConnectionClosed as exc:
                 # The browser went away mid-command; distinguish this from an Appsmith-side
                 # failure so the caller knows the write may have half-landed. Drop the dead
                 # socket so the next ensure_ready() reconnects instead of reusing it forever.
-                self.ws = None
-                self.session_id = None
-                self.context_id = None
-                self.next_id = 1
+                self._forget()
                 raise ConnectionError(
                     f"the Firefox connection dropped while running `{method}` — the browser "
                     "was closed or crashed. Any batch in flight may have been applied "
                     "partially; re-read state before retrying."
                 ) from exc
 
-    async def _evaluate(self, expression):
+    async def _evaluate(self, expression, timeout=DEFAULT_TIMEOUT):
         result = await self._send("script.evaluate", {
             "expression": expression,
             "target": {"context": self.context_id},
             "awaitPromise": True,
             "resultOwnership": "none",
-        })
+        }, timeout)
         if result.get("type") == "exception":
             raise RuntimeError(f"JS exception: {result.get('exceptionDetails')}")
         return self._unwrap_remote_value(result.get("result"))
 
     @staticmethod
-    def _unwrap_remote_value(remote_value):
-        """Convert a BiDi RemoteValue dict into a plain Python value."""
+    def _unwrap_remote_value(remote_value, seen=None):
+        """Convert a BiDi RemoteValue dict into a plain Python value. An object met more than once
+        in the result comes whole only the first time; after that Firefox sends just the
+        `internalId` both share, which `seen` resolves (None for an object inside itself)."""
         if remote_value is None:
             return None
+        seen = {} if seen is None else seen
         t = remote_value.get("type")
+        internal_id = remote_value.get("internalId")
+        if t in ("array", "object") and internal_id:
+            if "value" not in remote_value:
+                original = seen.get(internal_id)
+                return BiDiClient._unwrap_remote_value({"type": t, "value": original}, seen) if original is not None else None
+            children = BiDiClient._unwrap_remote_value({"type": t, "value": remote_value["value"]}, seen)
+            seen[internal_id] = remote_value["value"]
+            return children
         if t in ("string", "number", "boolean"):
             return remote_value.get("value")
         if t == "null":
@@ -233,10 +247,10 @@ class BiDiClient:
         if t == "undefined":
             return None
         if t == "array":
-            return [BiDiClient._unwrap_remote_value(x) for x in remote_value.get("value", [])]
+            return [BiDiClient._unwrap_remote_value(x, seen) for x in remote_value.get("value", [])]
         if t == "object":
             return {
-                BiDiClient._unwrap_remote_value(k) if isinstance(k, dict) else k: BiDiClient._unwrap_remote_value(val)
+                BiDiClient._unwrap_remote_value(k, seen) if isinstance(k, dict) else k: BiDiClient._unwrap_remote_value(val, seen)
                 for k, val in remote_value.get("value", [])
             }
         return remote_value

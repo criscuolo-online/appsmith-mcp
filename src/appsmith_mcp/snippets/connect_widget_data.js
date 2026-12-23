@@ -3,6 +3,9 @@
     // `{{query.data}}` (no JS mode), and for tables the editor-style data columns
     // (isDerived:false, processedTableData.map computedValue) with readable labels and formats.
     const store = window.__store;
+    /*@include _live_widget*/
+    /*@include _table_columns*/
+    /*@include _find_entity*/
     const state = store.getState();
     const cw = state.entities.canvasWidgets || {};
     // WIDGET_ID is a widget id or, failing that, a unique widget name.
@@ -11,8 +14,8 @@
     if (!w) return { error: `widget ${WIDGET_ID} not found` };
     const WID = w.widgetId;
 
-    const actions = state.entities.actions || [];
-    let action = actions.find(a => a.config && (a.config.name === QUERY || a.config.id === QUERY));
+    const found = findEntity(state.entities.actions, QUERY);
+    let action = (state.entities.actions || []).find(a => found.config && a.config === found.config);
     let qname = action && action.config.name;
     let inst = null;
     if (!action) {
@@ -27,28 +30,14 @@
                 || { config: { name: inst.name }, data: null };
         }
     }
-    if (!action) return { error: `query ${QUERY} not found on this page — list_queries / list_module_instances show the available names` };
+    if (!action) return { error: `${notHere("query", QUERY, found)} (list_queries / list_module_instances show the available names)` };
     const binding = `{{${qname}.data}}`;
 
     const body = Array.isArray(SAMPLE) ? SAMPLE : (action.data && action.data.body);
     const rows = Array.isArray(body) ? body.filter(r => r && typeof r === "object" && !Array.isArray(r)) : [];
     if (!rows.length && SAMPLE === null && w.type === "TABLE_WIDGET_V2" && (action.config.id || inst)) {
-        // No result in the editor yet: let the caller run the query first — but only a read-only one.
-        let sql = String((action.config.actionConfiguration || {}).body || "");
-        let pluginType = action.config.pluginType;
-        if (inst) {
-            // An instance only exposes a stub; read the SQL from the package module it comes from.
-            try {
-                const pub = (await (await fetch(`/api/v1/modules/${inst.sourceModuleId}`, { credentials: "include" })).json()).data || {};
-                const ents = (await (await fetch(`/api/v1/modules/${pub.originModuleId || inst.sourceModuleId}/entities`, { credentials: "include" })).json()).data || {};
-                const src = (ents.actions || []).find(a => a.isPublic) || (ents.actions || [])[0] || {};
-                sql = String((src.actionConfiguration || {}).body || "");
-                pluginType = src.pluginType;
-            } catch (e) { sql = ""; }
-        }
-        const readOnly = pluginType === "DB" && /^\s*(select|with)\b/i.test(sql)
-            && !/\b(insert|update|delete|merge|drop|alter|create|truncate|exec|execute|grant|revoke|into)\b/i.test(sql);
-        return inst ? { needsSample: true, instanceId: inst.id, readOnly } : { needsSample: true, queryId: action.config.id, readOnly };
+        // No result in the editor yet: the server runs the query first, if its policy allows it.
+        return { needsSample: true, ...(inst ? { instanceId: inst.id } : { queryId: action.config.id }) };
     }
     const sampleKeys = [];
     for (const r of rows.slice(0, 50)) for (const k of Object.keys(r)) if (!sampleKeys.includes(k)) sampleKeys.push(k);
@@ -73,8 +62,6 @@
     if (w.type === "WDS_TABLE_WIDGET") return { error: `widget is a responsive WDS_TABLE_WIDGET (its columns are not TABLE_WIDGET_V2 columns); nothing was written. Bind it with update_widgets: tableData = "{{${qname}.data}}"` };
     if (w.type !== "TABLE_WIDGET_V2") return { error: `widget is ${w.type}; connect_widget_data supports TABLE_WIDGET_V2, ${SELECTS.join(", ")}` };
 
-    const sanitize = id => String(id).replace(/[^a-zA-Z0-9_]/g, "_");
-    const looksLikeId = id => /^id$/i.test(id) || /^id[_A-Z]/.test(id) || /_id$/i.test(id);
     const humanize = id => {
         const s = String(id).replace(/([a-z0-9])([A-Z])/g, "$1 $2").replace(/[_\-]+/g, " ").trim().toLowerCase();
         return s ? s[0].toUpperCase() + s.slice(1) : String(id);
@@ -97,7 +84,6 @@
         if (vals.every(v => typeof v === "string" && /^https?:\/\//.test(v))) return { columnType: "url" };
         return { columnType: "text" };
     };
-    const NUMERIC = ["number", "currency"];
     const dataColumn = (key, index) => {
         const t = infer(key);
         const col = {
@@ -105,8 +91,8 @@
             cellBackground: "", columnType: t.columnType,
             computedValue: `{{${w.widgetName}.processedTableData.map((currentRow, currentIndex) => ( currentRow["${String(key).replace(/"/g, '\\"')}"]))}}`,
             currencyCode: "BRL", decimals: 0, enableFilter: true, enableSort: true,
-            horizontalAlignment: NUMERIC.includes(t.columnType) ? "RIGHT" : "LEFT",
-            id: sanitize(key), index, isCellEditable: false, isCellVisible: true, isDerived: false,
+            horizontalAlignment: NUMERIC_TYPES.includes(t.columnType) ? "RIGHT" : "LEFT",
+            id: sanitizeId(key), index, isCellEditable: false, isCellVisible: true, isDerived: false,
             isDisabled: false, isDiscardVisible: true, isEditable: false, isSaveVisible: true,
             isVisible: !looksLikeId(key), label: humanize(key), notation: "standard", originalId: key,
             sticky: "", textColor: "", textSize: "0.875rem", thousandSeparator: true, validation: {},
@@ -126,26 +112,15 @@
         if (c && c.isDerived && !primary[id]) { primary[id] = c; order.push(id); }
     }
 
-    const configured = [];
+    const configured = [], ignored = [];
     for (const spec of COLUMNS) {
-        const id = sanitize(spec.id);
+        const id = sanitizeId(spec.id);
         const c = primary[id];
-        if (!c) continue;
-        if (spec.label != null) c.label = spec.label;
-        if (spec.width != null) c.width = spec.width;
-        if (spec.columnType != null) {
-            c.columnType = spec.columnType;
-            if (spec.columnType === "currency" && spec.decimals == null) c.decimals = 2;
-            if (NUMERIC.includes(spec.columnType) && spec.align == null) c.horizontalAlignment = "RIGHT";
-        }
-        if (spec.align != null) c.horizontalAlignment = spec.align;
-        if (spec.hidden != null) c.isVisible = !spec.hidden;
-        for (const k of ["currencyCode", "decimals", "thousandSeparator", "notation"]) if (spec[k] != null) c[k] = spec[k];
-        if (spec.dateInputFormat != null) c.inputFormat = spec.dateInputFormat;
-        if (spec.dateOutputFormat != null) c.outputFormat = spec.dateOutputFormat;
+        if (!c) { ignored.push({ id, reason: `not a column of ${qname}'s result` }); continue; }
+        for (const skipped of applyColumnSpec(w.widgetName, c, spec)) ignored.push({ id, ...skipped });
         configured.push(id);
     }
-    const listed = COLUMNS.map(c => sanitize(c.id)).filter(id => primary[id]);
+    const listed = COLUMNS.map(c => sanitizeId(c.id)).filter(id => primary[id]);
     if (HIDE_UNLISTED && listed.length) {
         for (const id of Object.keys(primary)) if (!listed.includes(id) && !primary[id].isDerived) primary[id].isVisible = false;
     }
@@ -153,32 +128,24 @@
     order.forEach((id, i) => { primary[id].index = i; if (derived[id]) derived[id] = primary[id]; });
 
     const policy = __propertyPolicy({ widget: w, props: { tableData: binding }, replaceKeys: ["sourceData", "tableData"] });
-    const notColumn = p => !/^primaryColumns\./.test(p.key);
-    const bindings = policy.modify.dynamicBindingPathList.filter(notColumn);
-    for (const id of Object.keys(primary)) {
-        for (const [prop, v] of Object.entries(primary[id])) {
-            if (typeof v === "string" && /\{\{/.test(v)) bindings.push({ key: `primaryColumns.${id}.${prop}` });
-        }
-    }
-    const keepColumnPaths = list => (list || []).filter(p => !notColumn(p) && primary[p.key.split(".")[1]]);
     const override = {
         tableData: binding,
         primaryColumns: primary,
         columnOrder: order,
         derivedColumns: derived,
-        dynamicBindingPathList: bindings,
-        dynamicTriggerPathList: [...policy.modify.dynamicTriggerPathList.filter(notColumn), ...keepColumnPaths(w.dynamicTriggerPathList)],
-        dynamicPropertyPathList: [...policy.modify.dynamicPropertyPathList.filter(notColumn), ...keepColumnPaths(w.dynamicPropertyPathList)],
+        columnWidthMap: columnWidths(w, COLUMNS), columnUpdatedAt: Date.now(),
+        ...columnPathLists(policy.modify, primary),
     };
     // Same persistence as manage_table_columns: write through the layout PUT and patch the live
     // node without dispatching (a dispatch fires the table saga that resets columnOrder).
     const p = await __persistLayout({ overrides: { [WID]: override } });
-    if (p.persisted) Object.assign(cw[WID], override);
+    const inSync = p.persisted && await syncLiveWidget(WID, override);
 
     const res = { widgetId: WID, widgetName: w.widgetName, query: qname, tableData: binding,
         columnOrder: order, columns: order.map(id => ({ id, label: primary[id].label, columnType: primary[id].columnType, visible: primary[id].isVisible !== false })),
-        configured };
+        configured, ...(ignored.length ? { ignored } : {}) };
     if (!keysForColumns.length) res.warning = `${qname} has no result yet, so no columns were generated — run it (execute_queries) and call connect_widget_data again, or pass columns=[{id,...}]`;
+    if (p.persisted && !inSync) res.warning = STALE_EDITOR;
     if (p.persisted) res.persisted = true; else res.error = p.error || ("save failed: HTTP " + p.status);
     return res;
 })()

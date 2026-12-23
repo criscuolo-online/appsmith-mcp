@@ -4,7 +4,7 @@
     // replicated, not just listed. Pass IDS to filter; empty/absent returns them all.
     const actions = window.__store.getState().entities.actions || [];
     const plugins = window.__store.getState().entities.plugins?.list || [];
-    /*@include _redact_action*/
+    /*@include _redact*/
     const wanted = (Array.isArray(IDS) && IDS.length) ? new Set(IDS) : null;
     return actions
         .filter(a => a.config && (!wanted || wanted.has(a.config.id)))
@@ -22,8 +22,8 @@
                 // Embedded (inline-URL) datasources have no id; expose the URL so callers can
                 // tell which host the query really hits.
                 datasourceUrl: c.datasource && c.datasource.datasourceConfiguration
-                    && c.datasource.datasourceConfiguration.url,
-                actionConfiguration: redactLiteralHeaders(c.actionConfiguration),
+                    && redact(c.datasource.datasourceConfiguration.url),
+                actionConfiguration: redactAction(c.actionConfiguration),
                 runBehaviour: c.runBehaviour,
                 confirmBeforeExecute: c.confirmBeforeExecute,
                 executeOnLoad: c.executeOnLoad,

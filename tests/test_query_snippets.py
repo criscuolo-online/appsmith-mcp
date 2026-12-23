@@ -19,6 +19,7 @@ class QuerySnippetTests(unittest.TestCase):
         snippet = _load("create_queries")
         script = f"""
 let sent = null;
+global.REFETCH_WAIT_MS = 0;
 global.QUERIES = [{{
   name: 'Consulta', datasource_id: 'ds-1',
   action_config: {{ path: '/clientes/{{{{ appsmith.store.id }}}}' }},
@@ -55,6 +56,7 @@ global.fetch = async (_url, options) => {{
         snippet = _load("update_queries")
         script = f"""
 let sent = null;
+global.REFETCH_WAIT_MS = 0;
 global.UPDATES = [{{
   query_id: 'query-1',
   action_config: {{ body: '{{{{ inp.text }}}}' }},
@@ -88,6 +90,7 @@ global.fetch = async (_url, options) => {{
         snippet = _load("update_queries")
         script = f"""
 let sent = null;
+global.REFETCH_WAIT_MS = 0;
 global.UPDATES = [{{ query_id: 'query-1', datasource_id: 'ds-n8n' }}];
 global.document = {{ cookie: '' }};
 global.window = {{ __store: {{

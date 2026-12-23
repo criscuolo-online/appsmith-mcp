@@ -1,5 +1,6 @@
 (async () => {
     const store = window.__store;
+    /*@include _drop_canvas*/
     const out = [];
     let anyChanged = false;
     for (const u of UPDATES) {
@@ -7,18 +8,10 @@
         const w = cw[u.widget_id];
         if (!w) { out.push({ widgetId: u.widget_id, error: "not found" }); continue; }
 
-        // Resolve the real drop target: containers/tabs/forms wrap an inner CANVAS_WIDGET,
-        // and a widget must be parented to that canvas rather than the outer widget id.
-        // (For a TABS_WIDGET this picks the first tab's canvas; pass a specific tab's
-        // canvas id directly to target another tab.)
-        let targetId = u.new_parent_id;
-        let newParent = cw[targetId];
-        if (!newParent) { out.push({ widgetId: u.widget_id, error: `parent ${u.new_parent_id} not found` }); continue; }
-        let redirectedTo = null;
-        if (newParent.type !== "CANVAS_WIDGET") {
-            const innerCanvas = Object.values(cw).find(c => c.parentId === newParent.widgetId && c.type === "CANVAS_WIDGET");
-            if (innerCanvas) { targetId = innerCanvas.widgetId; newParent = innerCanvas; redirectedTo = targetId; }
-        }
+        if (!cw[u.new_parent_id]) { out.push({ widgetId: u.widget_id, error: `parent ${u.new_parent_id} not found` }); continue; }
+        const targetId = dropCanvas(cw, u.new_parent_id);
+        const newParent = cw[targetId];
+        const redirectedTo = targetId !== u.new_parent_id ? targetId : null;
         if (newParent.type !== "CANVAS_WIDGET") {
             out.push({ widgetId: u.widget_id, error: `parent ${u.new_parent_id} (${cw[u.new_parent_id].type}) doesn't accept children` });
             continue;

@@ -1,9 +1,10 @@
-(() => {
-    const state = window.__store.getState();
-    const cw = state.entities.canvasWidgets || {};
-    const parentId = PARENT_ID || "0";
+(async () => {
+    const store = window.__store;
+    /*@include _drop_canvas*/
+    const cw = store.getState().entities.canvasWidgets || {};
+    if (!cw[PARENT_ID || "0"]) return { error: `parent ${PARENT_ID} not found` };
+    const parentId = dropCanvas(cw, PARENT_ID || "0");
     const parent = cw[parentId];
-    if (!parent) return { error: `parent ${parentId} not found` };
 
     // Width: caller's COLUMNS, else fill the parent canvas's full column count.
     const columns = (typeof COLUMNS === "number" && COLUMNS > 0) ? COLUMNS : (parent.snapColumns || 64);
@@ -23,7 +24,7 @@
         : (availPx ? Math.max(4, Math.floor(availPx / rowSpace)) : (parent.bottomRow || 30));
 
     const id = "w_" + Math.random().toString(36).slice(2, 10);
-    window.__store.dispatch({
+    store.dispatch({
         type: "WIDGET_ADD_CHILD",
         payload: {
             widgetId: parentId, type: "CUSTOM_WIDGET", newWidgetId: id,
@@ -41,17 +42,19 @@
     };
     if (NAME) modify.widgetName = NAME;
     // Register any {{...}} prop (e.g. the themed backgroundColor) as a dynamic binding, else
-    // Appsmith stores it as a literal string and never evaluates it.
-    const w0 = window.__store.getState().entities.canvasWidgets[id] || {};
-    const bindPaths = (w0.dynamicBindingPathList || []).slice();
+    // Appsmith stores it as a literal string and never evaluates it. A default binding replaced by
+    // a literal (boxShadow: "none") leaves the list: the server refuses a page that still has it.
+    const w0 = store.getState().entities.canvasWidgets[id] || {};
+    const isBinding = v => typeof v === "string" && /\{\{[\s\S]*?\}\}/.test(v);
+    const bindPaths = (w0.dynamicBindingPathList || []).filter(p => !(p.key in modify) || isBinding(modify[p.key]));
     const seen = new Set(bindPaths.map(p => p.key));
     for (const [k, v] of Object.entries(modify)) {
-        if (typeof v === "string" && /\{\{[\s\S]*?\}\}/.test(v) && !seen.has(k)) {
+        if (isBinding(v) && !seen.has(k)) {
             bindPaths.push({ key: k }); seen.add(k);
         }
     }
     modify.dynamicBindingPathList = bindPaths;
-    window.__store.dispatch({
+    store.dispatch({
         type: "BATCH_UPDATE_WIDGET_PROPERTY",
         payload: { widgetId: id, updates: { modify } },
     });
@@ -59,19 +62,22 @@
     // Seeded source: write to both srcDoc and uncompiledSrcDoc via the persisting saga so
     // a reload / editor-pane interaction can't recompile stale uncompiled source over it.
     if (SEED) {
-        window.__store.dispatch({
+        store.dispatch({
             type: "UPDATE_WIDGET_PROPERTY_REQUEST",
             payload: { widgetId: id, propertyPath: "srcDoc", propertyValue: SRC },
         });
-        window.__store.dispatch({
+        store.dispatch({
             type: "UPDATE_WIDGET_PROPERTY_REQUEST",
             payload: { widgetId: id, propertyPath: "uncompiledSrcDoc", propertyValue: SRC },
         });
     }
 
-    const w = window.__store.getState().entities.canvasWidgets[id];
+    const w = store.getState().entities.canvasWidgets[id];
+    if (!w) return { error: "the editor did not add the widget (see get_logs)" };
+    const p = await __persistLayout({ overrides: { [id]: { ...modify, ...(SEED ? { srcDoc: SRC, uncompiledSrcDoc: SRC } : {}) } } });
     return {
-        widgetId: id, widgetName: w?.widgetName, type: w?.type, parent: w?.parentId,
-        columns, rows, measuredHeightPx: availPx, synced: SEED,
+        widgetId: id, widgetName: w.widgetName, type: w.type, parent: w.parentId,
+        columns, rows, measuredHeightPx: availPx,
+        ...(p.persisted ? { persisted: true, synced: SEED } : { synced: false, error: p.error || ("save failed: HTTP " + p.status) }),
     };
 })()

@@ -29,139 +29,115 @@ def pick(obj, allowed):
 
 
 def parse_function_names(body: str) -> list[str]:
-    """Return the top-level keys in `export default { ... }` whose values look like
-    functions (arrow, function expression, or method shorthand). Best-effort —
-    handles strings, comments, and nested braces but isn't a full JS parser."""
-    m = re.search(r"export\s+default\s*\{", body)
-    if not m:
+    """The keys of `export default { ... }` whose values are functions: method shorthand, function
+    expression or arrow. Not a full JS parser, but text inside strings, template literals, comments
+    and regular expressions is never taken for code."""
+    code = _mask_js(body)
+    start = re.search(r"export\s+default\s*\{", code)
+    if not start:
         return []
-    start = m.end()
-    end = _find_matching_brace(body, start)
-    if end is None:
-        return []
-    return _scan_top_level_functions(body[start:end])
+    names = []
+    for begin, end in _object_entries(code, start.end()):
+        entry = re.compile(r"\s*(?:async\b\s*(?!\s*[(:]))?\*?\s*([A-Za-z_$][\w$]*|\"[^\"]*\"|'[^']*')\s*([(:])").match(code, begin, end)
+        if not entry:
+            continue
+        if entry.group(2) == "(" or _is_function(code[entry.end():end]):
+            key = body[entry.start(1):entry.end(1)]
+            names.append(key[1:-1] if key[0] in "\"'" else key)
+    return names
 
 
-def _find_matching_brace(s: str, start: int) -> int | None:
+def _is_function(value: str) -> bool:
+    if re.match(r"\s*(?:async\b\s*)?(?:function\b|[A-Za-z_$][\w$]*\s*=>)", value):
+        return True
+    params = re.match(r"\s*(?:async\b\s*)?\(", value)
+    if not params:
+        return False
     depth = 1
-    in_str: str | None = None
-    in_block = False
-    in_line = False
-    i = start
-    while i < len(s) and depth > 0:
-        c = s[i]
-        nxt = s[i + 1] if i + 1 < len(s) else ""
-        if in_str:
-            if c == "\\":
-                i += 2
-                continue
-            if c == in_str:
-                in_str = None
-        elif in_block:
-            if c == "*" and nxt == "/":
-                in_block = False
-                i += 1
-        elif in_line:
-            if c == "\n":
-                in_line = False
-        elif c == "/" and nxt == "/":
-            in_line = True
-            i += 1
-        elif c == "/" and nxt == "*":
-            in_block = True
-            i += 1
-        elif c in ('"', "'", "`"):
-            in_str = c
-        elif c == "{":
-            depth += 1
-        elif c == "}":
-            depth -= 1
-            if depth == 0:
-                return i
-        i += 1
-    return None
+    for i in range(params.end(), len(value)):
+        depth += {"(": 1, ")": -1}.get(value[i], 0)
+        if depth == 0:
+            return bool(re.match(r"\s*=>", value[i + 1:]))
+    return False
 
 
-def _scan_top_level_functions(inner: str) -> list[str]:
-    names: list[str] = []
-    depth = 0
-    in_str: str | None = None
-    in_block = False
-    in_line = False
-    after_sep = True
-    j = 0
-    while j < len(inner):
-        c = inner[j]
-        nxt = inner[j + 1] if j + 1 < len(inner) else ""
-        if in_str:
-            if c == "\\":
-                j += 2
-                continue
-            if c == in_str:
-                in_str = None
-            j += 1
-            continue
-        if in_block:
-            if c == "*" and nxt == "/":
-                in_block = False
-                j += 2
-                continue
-            j += 1
-            continue
-        if in_line:
-            if c == "\n":
-                in_line = False
-            j += 1
-            continue
-        if c == "/" and nxt == "/":
-            in_line = True
-            j += 2
-            continue
-        if c == "/" and nxt == "*":
-            in_block = True
-            j += 2
-            continue
-        if c in ('"', "'", "`"):
-            in_str = c
-            j += 1
-            continue
+def _object_entries(code: str, start: int):
+    """(start, end) of each top-level entry of the object literal whose `{` ends at `start`."""
+    depth, begin = 0, start
+    for i in range(start, len(code)):
+        c = code[i]
         if c in "{[(":
             depth += 1
-            after_sep = False
-            j += 1
-            continue
-        if c in "}])":
+        elif c in "}])":
+            if depth == 0:
+                yield begin, i
+                return
             depth -= 1
-            after_sep = False
-            j += 1
-            continue
-        if depth == 0:
-            if c == ",":
-                after_sep = True
-                j += 1
-                continue
-            if c.isspace():
-                j += 1
-                continue
-            if after_sep:
-                m = re.match(r"(async\s+)?([A-Za-z_$][A-Za-z0-9_$]*)", inner[j:])
-                if m:
-                    name = m.group(2)
-                    end_k = j + m.end()
-                    rest = inner[end_k:].lstrip()
-                    if rest.startswith("("):
-                        names.append(name)
-                    elif rest.startswith(":"):
-                        v = rest[1:].lstrip()
-                        if (
-                            v.startswith("function")
-                            or v.startswith("(")
-                            or v.startswith("async")
-                            or re.match(r"[A-Za-z_$][A-Za-z0-9_$]*\s*=>", v)
-                        ):
-                            names.append(name)
-                    after_sep = False
-                    j = end_k
+        elif c == "," and depth == 0:
+            yield begin, i
+            begin = i + 1
+
+
+_REGEX_LITERAL = re.compile(r"/(?![*/])(?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^/\\\[\n])+/[a-z]*")
+# Where a `/` starts a regular expression instead of dividing: after an operator or a keyword.
+_BEFORE_REGEX = re.compile(r"(?:^|[(,=:\[!&|?{};+\-*%~^<>]|\b(?:return|typeof|case|in|of|do|else|void|delete|await))\s*$")
+
+
+def _mask_js(source: str) -> str:
+    """`source` with the text of strings, template literals, comments and regular expressions
+    blanked out, same length. Quotes stay, and so does the code inside `${ }`."""
+    out = list(source)
+    size = len(source)
+    templates = []  # brace depth at which each open `${` closes
+    depth = i = 0
+
+    def blank(begin, end):
+        for k in range(begin, min(end, size)):
+            if out[k] != "\n":
+                out[k] = " "
+
+    def template_text(begin):
+        """Blank template text from `begin`; returns where the code goes on."""
+        k = begin
+        while k < size and source[k] != "`" and not source.startswith("${", k):
+            k += 2 if source[k] == "\\" else 1
+        blank(begin, k)
+        if source.startswith("${", k):
+            templates.append(depth)
+            return k + 1  # the `{` is counted by the loop, like any other
+        return k + 1
+
+    while i < size:
+        c = source[i]
+        if c in "\"'":
+            end = i + 1
+            while end < size and source[end] not in (c, "\n"):
+                end += 2 if source[end] == "\\" else 1
+            blank(i + 1, end)
+            i = end + 1
+        elif c == "`":
+            i = template_text(i + 1)
+        elif source.startswith("//", i):
+            end = source.find("\n", i)
+            end = size if end < 0 else end
+            blank(i, end)
+            i = end
+        elif source.startswith("/*", i):
+            end = source.find("*/", i + 2)
+            end = size if end < 0 else end + 2
+            blank(i, end)
+            i = end
+        elif c == "/" and _BEFORE_REGEX.search("".join(out[max(0, i - 40):i])) and (literal := _REGEX_LITERAL.match(source, i)):
+            blank(i, literal.end())
+            i = literal.end()
+        else:
+            if c == "{":
+                depth += 1
+            elif c == "}":
+                depth -= 1
+                if templates and templates[-1] == depth:
+                    templates.pop()
+                    i = template_text(i + 1)
                     continue
-        j += 1
-    return names
+            i += 1
+    return "".join(out)

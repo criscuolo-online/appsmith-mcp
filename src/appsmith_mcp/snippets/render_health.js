@@ -1,27 +1,7 @@
 (async () => {
     const store = window.__store;
-    const pendingQueries = () =>
-        (store.getState().entities.actions || [])
-            .filter(a => a && a.isLoading)
-            .map(a => a.config && a.config.name)
-            .filter(Boolean);
-    const skeletonCount = () =>
-        document.querySelectorAll(".bp3-skeleton, .t--widget-skeleton, [class*='skeleton']").length;
-    const hasArtboard = () =>
-        !!document.querySelector(".t--canvas-artboard, [data-testid='t--canvas-artboard']");
-
-    // Called right after refresh_page, this used to measure the loading skeleton and report
-    // every table as broken. Wait for the page to settle first: no query in flight, no
-    // skeleton cells, artboard present. Bounded — a genuinely stuck query still returns, with
-    // settled:false and the query named, so the caller knows to wait rather than to "fix" it.
-    let settled = false;
-    for (let i = 0; i < 24; i++) {
-        if (hasArtboard() && pendingQueries().length === 0 && skeletonCount() === 0) {
-            settled = true;
-            break;
-        }
-        await new Promise(r => setTimeout(r, 250));
-    }
+    /*@include _settle*/
+    const settled = await settlePage();
 
     const s = store.getState();
     const cw = s.entities.canvasWidgets || {};

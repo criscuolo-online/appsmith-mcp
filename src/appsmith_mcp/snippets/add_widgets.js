@@ -1,5 +1,6 @@
 (async () => {
     const store = window.__store;
+    /*@include _drop_canvas*/
     const boxesIntersect = (a, b) =>
         a.leftColumn < b.rightColumn && b.leftColumn < a.rightColumn &&
         a.topRow < b.bottomRow && b.topRow < a.bottomRow;
@@ -10,20 +11,9 @@
         const cw = store.getState().entities.canvasWidgets || {};
         const requestedParent = spec.parent_id || "0";
         if (!cw[requestedParent]) { out.push({ error: `parent ${requestedParent} not found`, spec }); continue; }
-        // Resolve the real drop target. A MODAL/CONTAINER/TABS/FORM/LIST/STATBOX widget wraps an
-        // inner CANVAS_WIDGET, and children must be parented to THAT canvas — not the outer wrapper.
-        // WIDGET_ADD_CHILD does NOT auto-resolve this (unlike reparent_widgets), so a child added
-        // with parent_id=<modalId> lands on the wrapper and never renders (the "empty modal/card"
-        // bug). Redirect to the inner canvas here, mirroring reparent_widgets. (MainContainer "0"
-        // and any explicit CANVAS_WIDGET id are already canvases, so they pass through untouched;
-        // for a TABS_WIDGET this picks the first tab's canvas — pass a tab's canvas id to target
-        // another tab.)
-        let parentId = requestedParent;
-        let redirectedToInnerCanvas = null;
-        if (cw[parentId].type !== "CANVAS_WIDGET") {
-            const innerCanvas = Object.values(cw).find(c => c.parentId === parentId && c.type === "CANVAS_WIDGET");
-            if (innerCanvas) { parentId = innerCanvas.widgetId; redirectedToInnerCanvas = parentId; }
-        }
+        // WIDGET_ADD_CHILD does not resolve this itself: parented to the wrapper, a child never shows.
+        const parentId = dropCanvas(cw, requestedParent);
+        const redirectedToInnerCanvas = parentId !== requestedParent ? parentId : null;
         const id = spec.new_id || ("w_" + Math.random().toString(36).slice(2, 10));
         // WIDGET_ADD_CHILD mints the widget (and, for composites, its inner CANVAS_WIDGET via
         // blueprint) synchronously into canvasWidgets; BATCH_UPDATE applies props/name. Both are

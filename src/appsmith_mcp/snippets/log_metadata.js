@@ -28,8 +28,7 @@
         }
         return out;
     };
-    const filterSev = arr => SEVERITY ? arr.filter(e => e.severity === SEVERITY) : arr;
-    const logs = filterSev(d.logs || []).slice(-LIMIT).map(trim);
-    const errors = filterSev(Object.values(d.errors || {})).slice(-LIMIT).map(trim);
+    const logs = (d.logs || []).slice(-LIMIT).map(trim);
+    const errors = Object.values(d.errors || {}).slice(-LIMIT).map(trim);
     return { logs, errors };
 })()

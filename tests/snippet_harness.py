@@ -50,6 +50,24 @@ const __state = {
 };
 let __n = 1;
 const __subs = new Set();
+const __notify = () => { for (const fn of __subs) fn(); };
+// The server's copy of what the editor saves asynchronously: JS bodies, query configs, the DSL.
+const __server = { js: JSON.parse(JSON.stringify((__SEED.jsActions || []).map(j => j.config))), actions: {}, dsl: null };
+const __pending = {};   // saga name -> timer, for the debounce / takeLatest / takeLeading ones
+const __setPath = (obj, path, value) => {
+  const keys = String(path).replace(/\[(\d+)\]/g, ".$1").split(".");
+  let o = obj;
+  for (const k of keys.slice(0, -1)) { if (o[k] == null || typeof o[k] !== "object") o[k] = {}; o = o[k]; }
+  o[keys[keys.length - 1]] = value;
+};
+const __flatten = dsl => {
+  const out = {};
+  (function walk(n) { out[n.widgetId] = { ...n, children: (n.children || []).map(c => c.widgetId) }; (n.children || []).forEach(walk); })(JSON.parse(JSON.stringify(dsl)));
+  return out;
+};
+// Like immer: with `__SEED.frozen` the store's widgets cannot be changed in place.
+const __freeze = o => { if (o && typeof o === "object" && !Object.isFrozen(o)) { Object.freeze(o); Object.values(o).forEach(__freeze); } return o; };
+if (__SEED.frozen) __freeze(__state.entities.canvasWidgets);
 // The editor URL of an app, as the address bar shows it once the editor holds that app: the
 // slug form when the app has a slug, else the legacy id form. No app: the dashboard.
 // The page is the app's default page (its first, when the app lists pages), else "p1".
@@ -67,7 +85,7 @@ if (__SEED.appLoadsAfterMs) {
   setTimeout(() => { __state.ui.applications = { ...__state.ui.applications, currentApplication: loaded }; }, __SEED.appLoadsAfterMs);
 }
 globalThis.window = globalThis;
-globalThis.document = { cookie: "XSRF-TOKEN=x", location: { href: __SEED.url || __defaultUrl },
+globalThis.document = { cookie: "XSRF-TOKEN=x", querySelector: () => null, location: { href: __SEED.url || __defaultUrl },
                         visibilityState: __SEED.visibility || "visible" };
 window.location = document.location;
 if (__SEED.dom) {
@@ -91,10 +109,91 @@ window.__store = {
   subscribe: (fn) => { __subs.add(fn); return () => __subs.delete(fn); },
   dispatch: (a) => {
     __log.dispatched.push(JSON.parse(JSON.stringify(a)));
+    if (__SEED.frozen) __state.entities.canvasWidgets = JSON.parse(JSON.stringify(__state.entities.canvasWidgets));
     const cw = __state.entities.canvasWidgets;
+    const pageList = __state.entities.pageList;
     if (a.type === "BATCH_UPDATE_WIDGET_PROPERTY") {
       const w = cw[a.payload.widgetId];
-      if (w) Object.assign(w, JSON.parse(JSON.stringify(a.payload.updates.modify || {})));
+      if (w) for (const [k, v] of Object.entries(JSON.parse(JSON.stringify(a.payload.updates.modify || {})))) __setPath(w, k, v);
+    } else if (a.type === "WIDGET_DELETE_TAB_CHILD") {
+      // deleteTabChildSaga: `widgetId` is the tab's canvas, `index` its position in the ordered
+      // tabs. The last tab is never deleted.
+      const tab = cw[a.payload.widgetId];
+      const tabs = tab && cw[tab.parentId];
+      if (tabs && tabs.tabsObj) {
+        const ordered = Object.values(tabs.tabsObj).sort((x, y) => x.index - y.index);
+        if (ordered.length > 1) {
+          tabs.tabsObj = Object.fromEntries(ordered.filter((_, i) => i !== a.payload.index).map((t, i) => [t.id, { ...t, index: i }]));
+          tabs.children = (tabs.children || []).filter(c => c !== tab.widgetId);
+          delete cw[tab.widgetId];
+        }
+      }
+    } else if (a.type === "WIDGET_ADD_NEW_TAB_CHILD") {
+      const tabs = cw[a.payload.widgetId];
+      const id = "tab_new" + (__n++), canvas = "canvas_" + id;
+      cw[canvas] = { widgetId: canvas, widgetName: canvas, type: "CANVAS_WIDGET", parentId: tabs.widgetId, children: [] };
+      tabs.children = [...(tabs.children || []), canvas];
+      tabs.tabsObj = { ...tabs.tabsObj, [id]: { id, index: Object.keys(tabs.tabsObj).length, label: "Tab " + __n, widgetId: canvas, isVisible: true } };
+    } else if (a.type === "UPDATE_WIDGET_NAME_INIT") {
+      // updateWidgetNameSaga (takeLatest): the server refactors by NAME, so it renames every
+      // widget that has the old one; a name in use is refused.
+      clearTimeout(__pending.rename);
+      const oldName = (cw[a.payload.id] || {}).widgetName, newName = a.payload.newName;
+      __pending.rename = setTimeout(() => {
+        const now = __state.entities.canvasWidgets;
+        if (Object.values(now).some(w => w.widgetName === newName)) return;
+        for (const w of Object.values(now)) if (w.widgetName === oldName) w.widgetName = newName;
+        __notify();
+      }, 30);
+    } else if (a.type === "CREATE_PAGE_INIT") {
+      // takeLeading: a create dispatched while another runs is dropped.
+      if (!__pending.createPage) {
+        __pending.createPage = setTimeout(() => {
+          __pending.createPage = null;
+          const id = "newpage" + (__n++);
+          if ((__SEED.rejectPages || []).includes(a.payload.name)) return;
+          __state.entities.pageList = { currentPageId: pageList.currentPageId, applicationId: pageList.applicationId,
+            pages: [...__state.entities.pageList.pages, { pageId: id, basePageId: id, pageName: a.payload.name }] };
+          __notify();
+        }, 30);
+      }
+    } else if (["DELETE_PAGE_INIT", "DELETE_ACTION_INIT", "DELETE_JS_ACTION_INIT", "DELETE_DATASOURCE_INIT"].includes(a.type)) {
+      const id = a.payload.id;
+      // These sagas are takeLatest: a second one cancels the first before the editor shows it.
+      clearTimeout(__pending[a.type]);
+      const t = setTimeout(() => {
+        const e = __state.entities;
+        if ((__SEED.undeletable || []).includes(id)) return;
+        if (a.type === "DELETE_PAGE_INIT") e.pageList = { ...e.pageList, pages: e.pageList.pages.filter(p => p.pageId !== id) };
+        if (a.type === "DELETE_ACTION_INIT") e.actions = e.actions.filter(x => x.config.id !== id);
+        if (a.type === "DELETE_JS_ACTION_INIT") e.jsActions = e.jsActions.filter(x => x.config.id !== id);
+        if (a.type === "DELETE_DATASOURCE_INIT") e.datasources = { list: e.datasources.list.filter(x => x.id !== id) };
+        __notify();
+      }, 30);
+      __pending[a.type] = t;
+    } else if (a.type === "CREATE_JS_ACTION_INIT") {
+      // The editor then opens the new object, which means opening its page.
+      const r = a.payload.request;
+      setTimeout(() => {
+        const e = __state.entities;
+        e.jsActions = [...(e.jsActions || []), { config: { id: "newjs" + (__n++), name: r.name, pageId: r.pageId, body: r.body, actions: r.actions } }];
+        __notify();
+        setTimeout(() => { e.pageList = { ...e.pageList, currentPageId: r.pageId }; __notify(); }, 30);
+      }, 30);
+    } else if (["FETCH_ACTIONS_INIT", "FETCH_MODULE_ENTITIES_INIT", "FETCH_WORKFLOW_ACTIONS_INIT"].includes(a.type)) {
+      // The refetch replaces every query config with the server's copy, a moment later.
+      setTimeout(() => {
+        const known = new Set((__state.entities.actions || []).map(x => x.config.id));
+        const created = Object.entries(__server.actions).filter(([id]) => !known.has(id)).map(([id, config]) => ({ config: { ...config, id } }));
+        __state.entities.actions = [...(__state.entities.actions || []).map(x => ({ ...x, config: { ...x.config, ...(__server.actions[x.config.id] || {}) } })), ...created];
+        __notify();
+      }, 40);
+    } else if (a.type === "FETCH_PAGE_INIT" && __server.dsl) {
+      setTimeout(() => {
+        __state.entities.canvasWidgets = __flatten(__server.dsl);
+        if (__SEED.frozen) __freeze(__state.entities.canvasWidgets);
+        __notify();
+      }, 30);
     } else if (a.type === "WIDGET_ADD_CHILD") {
       const p = a.payload;
       const defaults = JSON.parse(JSON.stringify((__SEED.defaults || {})[p.type] || {}));
@@ -259,11 +358,25 @@ window.__store = {
       }
       __state.entities.canvasWidgets = next;
     } else if (a.type === "UPDATE_JS_ACTION_BODY_INIT") {
-      // The JS saga re-parses the body into its member functions and saves it.
-      const col = (__state.entities.jsActions || []).find(j => j.config && j.config.id === a.payload.id);
+      // The reducer takes the body at once; the save (handleUpdateJSCollectionBody) is debounced
+      // 100 ms across ALL JS objects, so of two dispatches in a row only the last is saved. Then
+      // the evaluation re-parses the functions, for objects of the open page only.
+      const { id, body } = a.payload;
+      const put = config => { __state.entities.jsActions = __state.entities.jsActions.map(j => j.config.id === id ? { ...j, config: { ...j.config, ...config } } : j); };
+      const col = (__state.entities.jsActions || []).find(j => j.config && j.config.id === id);
       if (col) {
-        const names = [...a.payload.body.matchAll(/^\s*(?:async\s+)?([A-Za-z_$][\w$]*)\s*\(/gm)].map(m => m[1]);
-        col.config = { ...col.config, body: a.payload.body, actions: names.map(name => ({ name })) };
+        put({ body });
+        clearTimeout(__pending.jsBody);
+        __pending.jsBody = setTimeout(() => {
+          if ((__SEED.jsSaveFails || []).includes(id)) return;
+          const saved = __server.js.find(c => c.id === id);
+          if (saved) saved.body = body;
+          if (!col.config.pageId || col.config.pageId === __state.entities.pageList.currentPageId) {
+            const names = [...body.matchAll(/^\s*(?:async\s+)?([A-Za-z_$][\w$]*)\s*\(/gm)].map(m => m[1]);
+            put({ actions: names.map(name => ({ name })) });
+          }
+          __notify();
+        }, 100);
       }
     } else if (a.type === "CREATE_APPLICATION_INIT" && (__SEED.createdApp || __SEED.createError)) {
       // Emulates createApplicationSaga: CREATE_APPLICATION_SUCCESS appends the created app to
@@ -329,6 +442,7 @@ window.__store = {
         for (const fn of __subs) fn();
       }, 50);
     }
+    if (__SEED.frozen) __freeze(__state.entities.canvasWidgets);
     for (const fn of __subs) fn();
     return a;
   },
@@ -337,6 +451,22 @@ globalThis.fetch = async (url, opts = {}) => {
   let body = opts.body;
   try { body = body ? JSON.parse(body) : body; } catch (e) {}
   __log.fetches.push({ url, method: opts.method || "GET", body });
+  const __ok = data => { const p = { responseMeta: { status: 200, success: true }, data }; return { status: 200, ok: true, json: async () => p, text: async () => JSON.stringify(p) }; };
+  if (opts.method === "PUT" && /\/api\/v1\/layouts\//.test(url) && body && body.dsl) {
+    // The server refuses a page where a registered binding path holds no binding.
+    const get = (o, key) => key.replace(/\[(\d+)\]/g, ".$1").split(".").reduce((v, k) => (v == null ? v : v[k]), o);
+    const bad = n => (n.dynamicBindingPathList || []).filter(({ key }) => { const v = get(n, key); return v === undefined || (typeof v === "string" && !v.includes("{{")); })
+      .map(({ key }) => `${n.widgetName}.${key}`).concat(...(n.children || []).map(bad));
+    const wrong = bad(body.dsl);
+    if (wrong.length) {
+      const p = { responseMeta: { status: 400, success: false, error: { code: "AE-APP-4022", message: "Binding path in the widget not found: " + wrong.join(", ") } } };
+      return { status: 400, ok: false, json: async () => p, text: async () => JSON.stringify(p) };
+    }
+    __server.dsl = body.dsl;
+  }
+  const __act = opts.method === "PUT" && url.match(/\/api\/v1\/actions\/([^/?]+)$/);
+  if (__act && body) __server.actions[__act[1]] = body;
+  if ((opts.method || "GET") === "GET" && /\/api\/v1\/collections\/actions\?/.test(url) && !(__SEED.responses || []).some(r => url.includes(r.match))) return __ok(__server.js);
   if (__SEED.serveLiveDsl && /\/api\/v1\/pages\/[^/?]+/.test(url) && (opts.method || "GET") === "GET") {
     // The server's copy of the page is the live store: as if the editor's own save had landed.
     const cw = __state.entities.canvasWidgets;
@@ -351,6 +481,7 @@ globalThis.fetch = async (url, opts = {}) => {
   // `bodies` answers successive calls in order (the last one repeats).
   const payload = !hit ? { responseMeta: { status: 200, success: true }, data: {} }
     : hit.bodies ? (hit.bodies.length > 1 ? hit.bodies.shift() : hit.bodies[0]) : hit.body;
+  if (opts.method === "POST" && url === "/api/v1/actions" && payload && payload.data && payload.data.id) __server.actions[payload.data.id] = { ...body, ...payload.data };
   return { status, ok: status < 300, json: async () => payload, text: async () => JSON.stringify(payload) };
 };
 """
@@ -368,6 +499,9 @@ const __script = fs.readFileSync(process.argv[3], "utf8");
     widgets: __state.entities.canvasWidgets,
     dispatched: __log.dispatched, fetches: __log.fetches,
     responses: __SEED.responses || [],
+    jsSaved: Object.fromEntries(__server.js.map(c => [c.id, c.body])),
+    pages: __state.entities.pageList.pages.map(p => p.pageName),
+    actionPaths: Object.fromEntries((__state.entities.actions || []).map(x => [x.config.id, (x.config.actionConfiguration || {}).path])),
   }));
   process.exit(0);
 })();
@@ -402,7 +536,7 @@ class FakeClient:
         self.navigations.append(url)
         self.seed = {**self.seed, **(self.seed.get("afterNavigate") or {}), "url": url}
 
-    async def run_snippet(self, snippet, json_constants=None, js_helpers=None, wait_for_save=False):
+    async def run_snippet(self, snippet, json_constants=None, js_helpers=None, wait_for_save=False, timeout=None):
         script = build_snippet_script(snippet, json_constants, js_helpers, wait_for_save)
         with tempfile.TemporaryDirectory() as tmp:
             seed_path = Path(tmp) / "seed.json"

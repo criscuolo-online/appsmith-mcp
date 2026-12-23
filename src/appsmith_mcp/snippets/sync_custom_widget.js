@@ -4,10 +4,12 @@
     // as N identical custom widgets (one per page) is the canonical case: edit the source once,
     // then sync it to the rest instead of re-applying every patch N times.
     const store = window.__store;
+    /*@include _live_widget*/
+    const isCustom = w => /^(WDS_)?CUSTOM_WIDGET$/.test(w.type);
     const cw = store.getState().entities.canvasWidgets || {};
     const src = cw[SOURCE_ID];
     if (!src) return { error: `source ${SOURCE_ID} not found` };
-    if (src.type !== "CUSTOM_WIDGET") return { error: `source ${SOURCE_ID} is ${src.type}, not a CUSTOM_WIDGET` };
+    if (!isCustom(src)) return { error: `source ${SOURCE_ID} is ${src.type}, not a CUSTOM_WIDGET` };
 
     const srcDoc = src.srcDoc || {};
     const uncompiled = src.uncompiledSrcDoc || srcDoc;
@@ -21,7 +23,7 @@
         if (tid === SOURCE_ID) { results.push({ widget_id: tid, error: "target is the source" }); continue; }
         const t = cw[tid];
         if (!t) { results.push({ widget_id: tid, error: "target not found" }); continue; }
-        if (t.type !== "CUSTOM_WIDGET") { results.push({ widget_id: tid, error: `target is ${t.type}, not a CUSTOM_WIDGET` }); continue; }
+        if (!isCustom(t)) { results.push({ widget_id: tid, error: `target is ${t.type}, not a CUSTOM_WIDGET` }); continue; }
 
         const modify = { srcDoc, uncompiledSrcDoc: uncompiled };
         if (COPY_MODEL && src.defaultModel !== undefined) modify.defaultModel = src.defaultModel;
@@ -37,14 +39,9 @@
             modify.dynamicTriggerPathList = [...existing, ...triggerKeys.map(key => ({ key }))];
         }
 
-        // Refresh the editor's iframe with the new source (the srcDoc saga also updates the client
-        // node), then keep the rest of the client node consistent by direct patch (unfrozen state,
-        // no BATCH_UPDATE) so a later __persistLayout rebuild doesn't drop what we copied.
+        // Refresh the editor's iframe with the new source; the rest of its copy follows the save.
         store.dispatch({ type: "UPDATE_WIDGET_PROPERTY_REQUEST", payload: { widgetId: tid, propertyPath: "srcDoc", propertyValue: srcDoc } });
         store.dispatch({ type: "UPDATE_WIDGET_PROPERTY_REQUEST", payload: { widgetId: tid, propertyPath: "uncompiledSrcDoc", propertyValue: uncompiled } });
-        const live = store.getState().entities.canvasWidgets[tid];
-        if (live) for (const [k, v] of Object.entries(modify)) if (k !== "srcDoc" && k !== "uncompiledSrcDoc") live[k] = v;
-
         overrides[tid] = modify;
         results.push({ widget_id: tid, name: t.widgetName });
     }
@@ -53,7 +50,10 @@
         const p = await __persistLayout({ overrides });
         for (const r of results) {
             if (r.error) continue;
-            if (p.persisted) r.synced = true;
+            if (p.persisted) {
+                r.synced = true;
+                if (!await syncLiveWidget(r.widget_id, overrides[r.widget_id])) r.warning = STALE_EDITOR;
+            }
             else r.error = p.error || ("save failed: HTTP " + p.status);
         }
     }

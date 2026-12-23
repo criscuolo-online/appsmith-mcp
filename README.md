@@ -171,9 +171,10 @@ Reconnect/restart the MCP process after updating to reload its catalog.
 - `list_js_objects` — List JS objects with their declared function names.
 - `get_js_objects` — Return full source of JS objects (bodies, functions, variables).
 - `create_js_objects` — Create one or more JS objects.
-- `update_js_objects` — Replace the source of one or more JS objects.
+- `update_js_objects` — Replace the source of one or more JS objects of the open page.
 - `delete_js_objects` — Delete one or more JS objects.
-- `patch_js_objects` — Make targeted edits to JS object bodies without rewriting them.
+- `patch_js_objects` — Make targeted edits to JS object bodies of the open page without
+  rewriting them.
 - `execute_js_functions` — Disabled by the read-only policy because JS functions can
   indirectly execute mutations and other side effects.
 
@@ -309,7 +310,11 @@ dispatch is never treated as proof.
 That `PUT` is refused when the *selected* page (where the write lands) is not the *rendered*
 page (whose widgets are in the store); persisting in that split state would overwrite the
 wrong page. `switch_page` waits until both converge before returning, and `get_build_context`
-lets you check `consistent` before a cross-page batch.
+lets you check `consistent` before a cross-page batch. It is also refused when the open editor
+is missing most of the widgets the server has (a page still loading): saving would erase them.
+
+JS object code is reported as `persisted: true` only once the server returns the new body, and
+a rename, creation or deletion only once the editor shows it.
 
 ## License
 

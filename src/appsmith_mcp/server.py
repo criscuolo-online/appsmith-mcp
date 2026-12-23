@@ -1,22 +1,22 @@
 import asyncio
-import atexit
 import base64
 import json
 from datetime import datetime, timedelta, timezone
 import re
-import signal
 import sys
 import time
 from collections import defaultdict, deque
+from contextlib import asynccontextmanager
 from pathlib import Path
 
+import anyio
 from mcp.server.fastmcp import Image
 from typing import Literal
 
 from appsmith_mcp.protocol import AppsmithMCP
 from appsmith_mcp.discovery import build_capabilities, read_guide
 
-from appsmith_mcp.bidi import BiDiClient
+from appsmith_mcp.bidi import DEFAULT_TIMEOUT, BiDiClient
 from appsmith_mcp.defaults import (
     DATASOURCE_CONFIG_DEFAULTS,
     QUERY_ACTION_CONFIG_DEFAULTS,
@@ -31,12 +31,14 @@ from appsmith_mcp.workflow_policy import (WORKFLOW_READ_REQUEST_TYPES, WORKFLOW_
                                           nested_workflow_ids)
 from appsmith_mcp.anvil_types import resolve_wds_type
 from appsmith_mcp.layout_guard import require_grid
-from appsmith_mcp.icons import BLUEPRINT_ICON_NAMES, find_icon_names
-from appsmith_mcp.query_configuration import prepare_action_configuration
+from appsmith_mcp.icons import find_icon_names
+from appsmith_mcp.query_configuration import prepare_action_configuration, reject_redacted
 from appsmith_mcp.panel_policy import validate_panel_writes
 from appsmith_mcp.widget_events import build_action
 from appsmith_mcp.utils import format_source, parse_function_names, pick
 from appsmith_mcp.validation import (
+    COLUMN_EVENT_BY_TYPE,
+    TABLE_COLUMN_PROPS,
     _known_props,
     format_problems,
     resolve_label_synonyms,
@@ -73,10 +75,7 @@ from appsmith_mcp.snippets import (
     CREATE_QUERIES_JS,
     DELETE_APP_JS,
     DELETE_CUSTOM_THEMES_JS,
-    DELETE_DATASOURCES_JS,
-    DELETE_JS_OBJECTS_JS,
-    DELETE_PAGES_JS,
-    DELETE_QUERIES_JS,
+    DELETE_ENTITIES_JS,
     DELETE_WIDGETS_JS,
     DUMP_STATE_JS,
     EDITOR_APP_JS,
@@ -135,8 +134,22 @@ from appsmith_mcp.snippets import (
     UPDATE_WIDGETS_JS,
 )
 
-mcp = AppsmithMCP("appsmith-mcp")
 client = BiDiClient()
+
+
+@asynccontextmanager
+async def _lifespan(_server):
+    """End the browser session when the MCP client goes away: Firefox allows only one, and a session
+    left behind blocks the next connection. It must happen here, in the event loop that owns the
+    socket."""
+    try:
+        yield
+    finally:
+        with anyio.CancelScope(shield=True):
+            await client.close()
+
+
+mcp = AppsmithMCP("appsmith-mcp", lifespan=_lifespan)
 ready = False
 
 # Injected (raw JS) into widget-mutation snippets so they can `await __persistLayout({overrides,
@@ -302,7 +315,7 @@ ANVIL_CONFIRM_MS = 10000
 HTTP_REQUEST_STRAY_KEYS = ("sendBody", "specifyBody", "jsonBody", "bodyParameters", "sendHeaders", "sendQuery")
 
 
-def _normalize_query_action_config(action_config):
+def _normalize_query_action_config(action_config, updating=False):
     """Normalize a query's actionConfiguration for the Appsmith REST plugin (feedback 3.5).
 
     - `json_body` (dict/list/str) → serialized `body` string + `pluginSpecifiedTemplates:[{value:True}]`
@@ -312,6 +325,9 @@ def _normalize_query_action_config(action_config):
     - stray httpRequest keys are dropped with a warning.
     - empty `{"key":"","value":""}` rows in headers/queryParameters are dropped (they pollute the
       action on every merge).
+
+    When `updating`, the header and `formData` that go with a JSON body are left to UPDATE_QUERIES_JS,
+    which merges them into the stored ones; here they would replace them (and drop the others).
 
     Returns `(config, warnings)`.
     """
@@ -326,13 +342,13 @@ def _normalize_query_action_config(action_config):
         elif jb is not None:
             cfg["body"] = str(jb)
         cfg.setdefault("pluginSpecifiedTemplates", [{"value": True}])
+    if "json_body" in action_config and not updating:
         headers = cfg.get("headers") if isinstance(cfg.get("headers"), list) else []
         if not any(isinstance(h, dict) and str(h.get("key", "")).lower() == "content-type" for h in headers):
             headers = [{"key": "Content-Type", "value": "application/json"}, *headers]
         cfg["headers"] = headers
         form_data = cfg.get("formData") if isinstance(cfg.get("formData"), dict) else {}
-        form_data.setdefault("apiContentType", "application/json")
-        cfg["formData"] = form_data
+        cfg["formData"] = {"apiContentType": "application/json", **form_data}
     stray = [k for k in HTTP_REQUEST_STRAY_KEYS if k in cfg]
     if stray:
         warnings.append(
@@ -352,7 +368,7 @@ def _normalize_query_action_config(action_config):
     return cfg, warnings
 
 
-def _prep_query_entry(entry: dict) -> tuple[dict, list]:
+def _prep_query_entry(entry: dict, updating: bool = False) -> tuple[dict, list]:
     """Fold a top-level `json_body` into action_config and normalize it (see
     `_normalize_query_action_config`). Leaves entries without body config untouched so the
     per-plugin defaults still apply. Returns `(entry, warnings)`."""
@@ -366,9 +382,19 @@ def _prep_query_entry(entry: dict) -> tuple[dict, list]:
         has_ac = True
     if not has_ac:
         return entry, []
-    cfg, warnings = _normalize_query_action_config(ac)
+    cfg, warnings = _normalize_query_action_config(ac, updating)
     entry["action_config"] = cfg
+    if updating and "json_body" in ac:
+        entry["json_body"] = True
     return entry, warnings
+
+
+def _with_warnings(raw, warnings_by_index: dict[int, list]) -> list:
+    results = _as_list(raw)
+    for i, r in enumerate(results):
+        if isinstance(r, dict) and i in warnings_by_index:
+            r.setdefault("warnings", []).extend(warnings_by_index[i])
+    return results
 
 
 WORKSPACE_FIELDS = ("id", "name")
@@ -388,13 +414,55 @@ CUSTOM_WIDGET_FIELDS = (
 )
 
 
+# How long a snippet waits for an editor saga to land (rename, create, delete) and for a JS
+# object's code to reach the server.
+SAGA_WAIT_MS = 8000
+MAX_PAGE_NAME = 30
+JS_SAVE_WAIT_MS = 10000
+# How long to wait for the editor to receive a query just saved, so that running it runs the new one.
+REFETCH_WAIT_MS = 5000
+
+
+def _batch_timeout(entries, wait_ms: int) -> float:
+    """Seconds for a snippet that handles `entries` one at a time, each waiting up to `wait_ms`."""
+    return DEFAULT_TIMEOUT + len(entries or []) * wait_ms / 1000
+
+
+def _as_dict(raw) -> dict:
+    return raw if isinstance(raw, dict) else {"raw": raw}
+
+
+def _as_list(raw) -> list:
+    """A snippet's per-entry results. A snippet that could not start answers one `{error}` instead
+    of a list: keep it, an empty list would read as "nothing to do"."""
+    if isinstance(raw, dict):
+        return [raw]
+    return raw if isinstance(raw, list) else []
+
+
+def _first(raw):
+    """The result of a snippet called with a single entry."""
+    return raw[0] if isinstance(raw, list) and raw else raw
+
+
+async def _delete_entities(kind: str, ids: list[str]) -> list:
+    await ensure_ready()
+    raw = await client.run_snippet(
+        DELETE_ENTITIES_JS,
+        json_constants={"KIND": kind, "IDS": ids or [], "WAIT_MS": SAGA_WAIT_MS},
+        timeout=_batch_timeout(ids, SAGA_WAIT_MS),
+    )
+    return _as_list(raw)
+
+
 async def ensure_ready():
     global ready
     if client.ws is None or client.session_id is None:
         # New connection means a new page (e.g. Firefox relaunched): bootstrap again.
         ready = False
     try:
-        await client.connect()
+        if await client.connect():
+            ready = False
     except RuntimeError as e:
         # A leaked orphan session can't be ended from a fresh connection (BiDi allows only one,
         # and session.end targets THIS connection, which has none) — so retrying just hits the
@@ -501,7 +569,7 @@ async def _assess_queries(query_ids: list[str]) -> tuple[list[tuple[str, dict | 
         if action is None:
             decisions.append((query_id, _blocked_query(
                 query_id,
-                "Execução bloqueada pela política somente leitura: metadados da query não encontrados.",
+                "Execution blocked by the read-only policy: query metadata not found.",
             )))
             continue
         if str(action.get("pluginPackageName") or "").lower() == WORKFLOW_PLUGIN_PACKAGE:
@@ -575,8 +643,8 @@ async def _assess_workflow_query(action: dict) -> dict | None:
             reason = await _waiting_runs_reason(workflow_id, info)
             blocked = {"error": f"Workflow not run: {reason}."} if reason else None
         return _blocked_query(action.get("id"), blocked["error"], action.get("name")) if blocked else None
-    return _blocked_query(action.get("id"), "Execução bloqueada pela política somente leitura: não foi "
-                          "possível ler qual workflow esta query executa.", action.get("name"))
+    return _blocked_query(action.get("id"), "Execution blocked by the read-only policy: could not "
+                          "read which workflow this query runs.", action.get("name"))
 
 
 async def _assess_instances(instances: list[str]) -> tuple[list[tuple[str, dict | None]], list[str]]:
@@ -602,7 +670,7 @@ async def _assess_instances(instances: list[str]) -> tuple[list[tuple[str, dict 
         if not action:
             decisions.append((ref, _blocked_query(
                 row.get("id") or ref,
-                "Execução bloqueada pela política somente leitura: query da instância não encontrada.",
+                "Execution blocked by the read-only policy: the instance's query was not found.",
                 row.get("name"),
             )))
             continue
@@ -780,10 +848,16 @@ async def _reload_editor(url: str | None = None) -> None:
     await ensure_ready()
 
 
-async def _wait_for_editor_save() -> None:
-    """Wait until the editor's pending page save has settled (SAVE_WAIT_JS), without changing
-    anything, so the next call cannot race an autosave."""
-    await client.run_snippet("[]", wait_for_save=True)
+async def _wait_for_editor(timeout: int, is_open) -> tuple[bool, dict | None]:
+    """Wait until the editor finished opening what `is_open` recognises in its build context. The
+    Redux store exists before that, and a write made then would target nothing."""
+    ctx = None
+    for _ in range(max(1, int(timeout * 2))):
+        ctx = await client.run_snippet(GET_BUILD_CONTEXT_JS, js_helpers=LAYOUT)
+        if isinstance(ctx, dict) and ctx.get("ready") and is_open(ctx):
+            return True, ctx
+        await asyncio.sleep(0.5)
+    return False, ctx
 
 
 async def _open_app_editor(app_id: str, editor_url: str) -> bool:
@@ -963,7 +1037,7 @@ async def delete_app(app_id: str) -> dict:
         DELETE_APP_JS,
         json_constants={"APP_ID": app_id},
     )
-    return raw if isinstance(raw, dict) else {"raw": raw}
+    return _as_dict(raw)
 
 
 @mcp.tool()
@@ -982,7 +1056,6 @@ async def get_logs(limit: int = 50, include_messages: bool = False) -> dict:
     raw = await client.run_snippet(
         LOG_METADATA_JS,
         json_constants={
-            "SEVERITY": None,
             "LIMIT": int(limit),
             "INCLUDE_MESSAGES": bool(include_messages),
         },
@@ -1077,7 +1150,7 @@ async def _anvil_add_widgets(widgets: list[dict], allow_bindings: list[str] | No
                         "SAVE_IDLE_MS": ANVIL_SAVE_IDLE_MS},
         js_helpers=ANVIL_WRITE,
     )
-    results = raw if isinstance(raw, list) else []
+    results = _as_list(raw)
     for i, (entry, spec) in enumerate(zip(results, translated)):
         if not isinstance(entry, dict):
             continue
@@ -1205,7 +1278,7 @@ async def add_widgets(widgets: list[dict], allow_bindings: list[str] | None = No
         json_constants={"WIDGETS": resolved},
         js_helpers=WIDGET_WRITE,
     )
-    results = raw if isinstance(raw, list) else []
+    results = _as_list(raw)
     for entry, spec in zip(results, widgets):
         if not isinstance(entry, dict):
             continue
@@ -1334,7 +1407,7 @@ async def update_widgets(
         json_constants={"UPDATES": updates},
         js_helpers=WIDGET_WRITE,
     )
-    results = raw if isinstance(raw, list) else []
+    results = _as_list(raw)
     for entry in results:
         if isinstance(entry, dict):
             notes = [w["warning"] for w in warnings if w["widgetId"] == entry.get("widgetId")]
@@ -1583,7 +1656,7 @@ async def delete_widgets(widget_ids: list[str]) -> list:
         json_constants={"WIDGET_IDS": widget_ids or []},
         js_helpers=PERSIST,
     )
-    return raw if isinstance(raw, list) else []
+    return _as_list(raw)
 
 
 @mcp.tool()
@@ -1607,21 +1680,28 @@ async def set_widget_bounds(updates: list[dict]) -> list:
         json_constants={"UPDATES": updates or []},
         js_helpers=PERSIST,
     )
-    return raw if isinstance(raw, list) else []
+    return _as_list(raw)
+
+
+async def _rename_widgets(updates: list[dict]) -> list:
+    raw = await client.run_snippet(
+        RENAME_WIDGETS_JS,
+        json_constants={"UPDATES": updates, "WAIT_MS": SAGA_WAIT_MS},
+        js_helpers=PERSIST,
+        timeout=_batch_timeout(updates, SAGA_WAIT_MS),
+    )
+    return _as_list(raw)
 
 
 @mcp.tool()
 async def rename_widgets(updates: list[dict]) -> list:
     """Rename multiple widgets in one tool call. Each entry is `{"widget_id": <id>,
     "new_name": <str>}`. New names must be valid Appsmith identifiers (alphanumeric,
-    can't start with a digit, no spaces) — Appsmith may reject conflicts."""
+    can't start with a digit, no spaces). A name already used by a widget, query or JS object is
+    refused. References to the old name are rewritten, except when another widget has the same
+    name (the entry then carries a `warning`): only the widget asked for is renamed."""
     await ensure_ready()
-    raw = await client.run_snippet(
-        RENAME_WIDGETS_JS,
-        json_constants={"UPDATES": updates or []},
-        js_helpers=PERSIST,
-    )
-    return raw if isinstance(raw, list) else []
+    return await _rename_widgets(updates or [])
 
 
 @mcp.tool()
@@ -1691,13 +1771,13 @@ async def reparent_widgets(updates: list[dict]) -> list:
                             "SAVE_IDLE_MS": ANVIL_SAVE_IDLE_MS},
             js_helpers=ANVIL_STRUCTURE,
         )
-        return raw if isinstance(raw, list) else []
+        return _as_list(raw)
     raw = await client.run_snippet(
         REPARENT_WIDGETS_JS,
         json_constants={"UPDATES": updates or []},
         js_helpers=PERSIST,
     )
-    return raw if isinstance(raw, list) else []
+    return _as_list(raw)
 
 
 # A section's zones share 12 columns; the editor holds at most 4 zones per section and never
@@ -1783,7 +1863,7 @@ async def clear_canvas() -> dict:
         )
     else:
         raw = await client.run_snippet(CLEAR_CANVAS_JS, js_helpers=PERSIST)
-    return raw if isinstance(raw, dict) else {"raw": raw}
+    return _as_dict(raw)
 
 
 @mcp.tool()
@@ -1806,7 +1886,7 @@ async def get_widget(widget_id: str, include_source: bool = False, fields: list[
             "FIELDS": fields or [],
         },
     )
-    return raw if isinstance(raw, dict) else {"raw": raw}
+    return _as_dict(raw)
 
 
 @mcp.tool()
@@ -1817,7 +1897,7 @@ async def list_widgets() -> list:
     `find_widgets` filters by type/props/parent, `export_page` is the whole DSL."""
     await ensure_ready()
     raw = await client.run_snippet(LIST_WIDGETS_JS)
-    return raw if isinstance(raw, list) else []
+    return _as_list(raw)
 
 
 @mcp.tool()
@@ -1857,7 +1937,7 @@ async def check_layout() -> dict:
     await ensure_ready()
     await require_grid("check_layout")
     raw = await client.run_snippet(CHECK_LAYOUT_JS)
-    return raw if isinstance(raw, dict) else {"raw": raw}
+    return _as_dict(raw)
 
 
 @mcp.tool()
@@ -1888,7 +1968,7 @@ async def lint_design() -> dict:
     await ensure_ready()
     await require_grid("lint_design")
     raw = await client.run_snippet(LINT_DESIGN_JS)
-    return raw if isinstance(raw, dict) else {"raw": raw}
+    return _as_dict(raw)
 
 
 @mcp.tool()
@@ -1905,31 +1985,33 @@ async def reset_widget_tree(container_id: str) -> dict:
         RESET_WIDGET_TREE_JS,
         json_constants={"CONTAINER_ID": container_id},
     )
-    return raw if isinstance(raw, dict) else {"raw": raw}
+    return _as_dict(raw)
 
 
 @mcp.tool()
 async def create_pages(names: list[str]) -> list:
-    """Create multiple blank pages in the current application in one tool call. Waits for
-    each create to land and returns its real `pageId` (or null if it didn't appear in time),
-    so you can immediately switch_page / target it."""
+    """Create multiple blank pages in the current application in one tool call (names of up to 30
+    characters, the most Appsmith accepts). Waits for each create to land and returns its real
+    `pageId` (or null plus an `error` if it didn't appear), so you can immediately switch_page /
+    target it. The editor is left on the last page created."""
+    too_long = [n for n in names or [] if len(str(n)) > MAX_PAGE_NAME]
+    if too_long:
+        raise ValueError(f"create_pages: page names have at most {MAX_PAGE_NAME} characters; nothing was "
+                         f"created. Too long: {', '.join(repr(n) for n in too_long)}")
     await ensure_ready()
     raw = await client.run_snippet(
         CREATE_PAGES_JS,
-        json_constants={"NAMES": names or []},
+        json_constants={"NAMES": names or [], "WAIT_MS": SAGA_WAIT_MS},
+        timeout=_batch_timeout(names, SAGA_WAIT_MS),
     )
-    return raw if isinstance(raw, list) else []
+    return _as_list(raw)
 
 
 @mcp.tool()
 async def delete_pages(page_ids: list[str]) -> list:
-    """Delete multiple pages in one tool call."""
-    await ensure_ready()
-    raw = await client.run_snippet(
-        DELETE_PAGES_JS,
-        json_constants={"PAGE_IDS": page_ids or []},
-    )
-    return raw if isinstance(raw, list) else []
+    """Delete multiple pages in one tool call. Returns per entry
+    `{id, name, deleted: true}`, confirmed in the editor, or `{id, error}`."""
+    return await _delete_entities("page", page_ids)
 
 
 @mcp.tool()
@@ -1947,7 +2029,7 @@ async def switch_page(page_id: str) -> dict:
         SWITCH_PAGE_JS,
         json_constants={"PAGE_ID": page_id},
     )
-    return raw if isinstance(raw, dict) else {"raw": raw}
+    return _as_dict(raw)
 
 
 @mcp.tool()
@@ -1960,7 +2042,7 @@ async def get_build_context() -> dict:
     or the persist layer will refuse the write to avoid corrupting the other page."""
     await ensure_ready()
     raw = await client.run_snippet(GET_BUILD_CONTEXT_JS, js_helpers=LAYOUT)
-    return raw if isinstance(raw, dict) else {"raw": raw}
+    return _as_dict(raw)
 
 
 @mcp.tool()
@@ -1972,7 +2054,7 @@ async def get_eval_errors() -> dict:
     Returns `{count, errors}`; an empty list means nothing is currently erroring."""
     await ensure_ready()
     raw = await client.run_snippet(GET_EVAL_ERRORS_JS)
-    return raw if isinstance(raw, dict) else {"raw": raw}
+    return _as_dict(raw)
 
 
 @mcp.tool()
@@ -1991,7 +2073,7 @@ async def find_widgets(where: dict | None = None, widget_type: str | None = None
         FIND_WIDGETS_JS,
         json_constants={"WHERE": where or {}, "TYPE": widget_type, "PARENT_ID": parent_id},
     )
-    return raw if isinstance(raw, dict) else {"raw": raw}
+    return _as_dict(raw)
 
 
 @mcp.tool()
@@ -2001,7 +2083,7 @@ async def get_widget_style(widget_id: str) -> dict:
     `{id, name, type, style:{...}}` (only style props actually set on the widget)."""
     await ensure_ready()
     raw = await client.run_snippet(GET_WIDGET_STYLE_JS, json_constants={"WIDGET_ID": widget_id})
-    return raw if isinstance(raw, dict) else {"raw": raw}
+    return _as_dict(raw)
 
 
 @mcp.tool()
@@ -2012,15 +2094,7 @@ async def get_page_background() -> dict:
     Returns `{mainContainerBackground, themeBackground, effective}`."""
     await ensure_ready()
     raw = await client.run_snippet(GET_PAGE_BACKGROUND_JS)
-    return raw if isinstance(raw, dict) else {"raw": raw}
-
-
-async def _eval_one(path: str) -> dict:
-    raw = await client.run_snippet(
-        INSPECT_STATE_JS,
-        json_constants={"MODE": "eval_value", "ARG": {"path": path}},
-    )
-    return raw if isinstance(raw, dict) else {"raw": raw}
+    return _as_dict(raw)
 
 
 @mcp.tool()
@@ -2036,13 +2110,14 @@ async def eval_value(paths: list[str] | str) -> dict:
     With a list, returns a map of path -> value (null if it doesn't resolve). With a single path
     string, returns `{path, found, value}`."""
     await ensure_ready()
+    wanted = [paths] if isinstance(paths, str) else list(paths or [])
+    raw = await client.run_snippet(
+        INSPECT_STATE_JS,
+        json_constants={"MODE": "eval_value", "ARG": {"paths": wanted}},
+    )
     if isinstance(paths, str):
-        return await _eval_one(paths)
-    out = {}
-    for p in paths or []:
-        r = await _eval_one(p)
-        out[p] = r.get("value") if r.get("found") else None
-    return out
+        return _as_dict(_first(raw))
+    return {p: r.get("value") if r.get("found") else None for p, r in zip(wanted, _as_list(raw))}
 
 
 @mcp.tool()
@@ -2055,7 +2130,7 @@ async def get_store(keys: list[str] | None = None) -> dict:
         INSPECT_STATE_JS,
         json_constants={"MODE": "get_store", "ARG": {"keys": keys or []}},
     )
-    return raw if isinstance(raw, dict) else {"raw": raw}
+    return _as_dict(raw)
 
 
 @mcp.tool()
@@ -2066,10 +2141,11 @@ async def set_store(entries: list[dict]) -> dict:
     `storeValue(key, value, persist)`. `persist: true` also writes the app's persistent store so it
     survives a reload. (JS-object code runs in a worker that can't reach the page, which is why
     storeValue can't be driven directly — this dispatches the same update from the main thread.)
-    Returns `{applied:[{key, persist}], store}`."""
+    Returns `{applied:[{key, persist}], keys}` (`keys`: every key now in the store; read values
+    with get_store)."""
     await ensure_ready()
     raw = await client.run_snippet(SET_STORE_JS, json_constants={"ENTRIES": entries or []})
-    return raw if isinstance(raw, dict) else {"raw": raw}
+    return _as_dict(raw)
 
 
 @mcp.tool()
@@ -2106,7 +2182,7 @@ async def get_datasource(datasource_id: str) -> dict:
             "ARG": {"datasource_id": datasource_id},
         },
     )
-    return raw if isinstance(raw, dict) else {"raw": raw}
+    return _as_dict(raw)
 
 
 @mcp.tool()
@@ -2131,7 +2207,7 @@ async def get_queries(query_ids: list[str] | None = None) -> list:
         GET_QUERIES_JS,
         json_constants={"IDS": query_ids or []},
     )
-    return raw if isinstance(raw, list) else []
+    return _as_list(raw)
 
 
 @mcp.tool()
@@ -2143,6 +2219,7 @@ async def create_datasources(datasources: list[dict]) -> list:
     DB templates have empty host/port/credentials — populate them via `datasource_config`
     for a working connection. `workspace_id` defaults to the currently selected workspace.
     The Redux list is refetched once at the end."""
+    reject_redacted(datasources or [])
     await ensure_ready()
     raw = await client.run_snippet(
         CREATE_DATASOURCES_JS,
@@ -2151,7 +2228,7 @@ async def create_datasources(datasources: list[dict]) -> list:
             "DEFAULTS": DATASOURCE_CONFIG_DEFAULTS,
         },
     )
-    return raw if isinstance(raw, list) else []
+    return _as_list(raw)
 
 
 @mcp.tool()
@@ -2191,7 +2268,7 @@ async def create_queries(queries: list[dict]) -> list:
         config = entry.get("action_config")
         if config is not None:
             if not isinstance(config, dict):
-                raise ValueError("action_config deve ser um objeto")
+                raise ValueError("action_config must be an object")
             prepared, binding_paths = prepare_action_configuration(config)
             entry["action_config"] = prepared
             entry["dynamic_binding_paths"] = binding_paths + [
@@ -2208,14 +2285,10 @@ async def create_queries(queries: list[dict]) -> list:
         json_constants={
             "QUERIES": prepped,
             "DEFAULTS": QUERY_ACTION_CONFIG_DEFAULTS,
+            "REFETCH_WAIT_MS": REFETCH_WAIT_MS,
         },
     )
-    if isinstance(raw, list):
-        for i, r in enumerate(raw):
-            if isinstance(r, dict) and i in warnings_by_index:
-                r.setdefault("warnings", []).extend(warnings_by_index[i])
-        return raw
-    return []
+    return _with_warnings(raw, warnings_by_index)
 
 
 @mcp.tool()
@@ -2239,40 +2312,28 @@ async def update_queries(updates: list[dict]) -> list:
     every update, so `{{...}}` in path/body/headers/queryParameters is registered and actually
     evaluated (this also repairs queries that were saved without binding paths). Pass
     `dynamic_binding_paths` only to force extra dotted keys. Literal values in
-    Authorization/API-key headers are refused before the update reaches the browser. The Redux
-    action list is refetched once at the end."""
-    await ensure_ready()
-    query_ids = [u.get("query_id") for u in (updates or []) if isinstance(u, dict) and u.get("query_id")]
-    current = await client.run_snippet(GET_QUERIES_JS, json_constants={"IDS": query_ids})
-    current_by_id = {q.get("id"): q for q in (current or []) if isinstance(q, dict) and q.get("id")}
+    Authorization/API-key headers are refused before the update reaches the browser, and so is the
+    `[REDACTED]` that get_queries shows for a stored secret: leave that key out and it is kept. The
+    editor has the new version when this returns (or the entry carries a warning)."""
     prepped, warnings_by_index = [], {}
     for i, u in enumerate(updates or []):
-        entry, warns = _prep_query_entry(u)
-        existing = current_by_id.get(u.get("query_id"))
-        if existing is not None:
-            existing_config = existing.get("actionConfiguration") or {}
-            patch_config = entry.get("action_config") or {}
-            if not isinstance(existing_config, dict) or not isinstance(patch_config, dict):
-                raise ValueError("action_config deve ser um objeto")
-            # Merge here so the binding paths (and the secret check) cover the final config.
-            prepared, binding_paths = prepare_action_configuration({**existing_config, **patch_config})
-            entry["action_config"] = prepared
-            entry["dynamic_binding_paths"] = binding_paths + [
-                p for p in (u.get("dynamic_binding_paths") or []) if p not in binding_paths
-            ]
+        # Only the patch goes to the browser, which merges it into the stored configuration (the
+        # copy the tools read has its secrets replaced) and recomputes the binding paths.
+        entry, warns = _prep_query_entry(u, updating=True)
+        config = entry.get("action_config")
+        if config is not None:
+            if not isinstance(config, dict):
+                raise ValueError("action_config must be an object")
+            entry["action_config"], _ = prepare_action_configuration(config)
         prepped.append(entry)
         if warns:
             warnings_by_index[i] = warns
+    await ensure_ready()
     raw = await client.run_snippet(
         UPDATE_QUERIES_JS,
-        json_constants={"UPDATES": prepped},
+        json_constants={"UPDATES": prepped, "REFETCH_WAIT_MS": REFETCH_WAIT_MS},
     )
-    if isinstance(raw, list):
-        for i, r in enumerate(raw):
-            if isinstance(r, dict) and i in warnings_by_index:
-                r.setdefault("warnings", []).extend(warnings_by_index[i])
-        return raw
-    return []
+    return _with_warnings(raw, warnings_by_index)
 
 
 @mcp.tool()
@@ -2354,7 +2415,7 @@ async def execute_queries(
                 "id": query_id,
                 "ok": False,
                 "blocked": False,
-                "error": "A execução permitida não retornou resultado.",
+                "error": "The query was allowed but returned no result.",
             })
     return result
 
@@ -2383,7 +2444,7 @@ async def set_page_load_actions(query_ids: list[str], enable: bool = True) -> di
         js_helpers=PERSIST,
         wait_for_save=True,
     )
-    return raw if isinstance(raw, dict) else {"raw": raw}
+    return _as_dict(raw)
 
 
 @mcp.tool()
@@ -2404,18 +2465,14 @@ async def set_run_behaviour(items: list[dict]) -> dict:
     `{results:[{target, id, runBehaviour, reason?}|{error}], onLoad:[{id, name}]}`."""
     await ensure_ready()
     raw = await client.run_snippet(SET_RUN_BEHAVIOUR_JS, json_constants={"ITEMS": items or []})
-    return raw if isinstance(raw, dict) else {"raw": raw}
+    return _as_dict(raw)
 
 
 @mcp.tool()
 async def delete_queries(query_ids: list[str]) -> list:
-    """Delete multiple queries in one tool call."""
-    await ensure_ready()
-    raw = await client.run_snippet(
-        DELETE_QUERIES_JS,
-        json_constants={"ACTION_IDS": query_ids or []},
-    )
-    return raw if isinstance(raw, list) else []
+    """Delete multiple queries in one tool call. Returns per entry
+    `{id, name, deleted: true}`, confirmed in the editor, or `{id, error}`."""
+    return await _delete_entities("query", query_ids)
 
 
 @mcp.tool()
@@ -2425,23 +2482,20 @@ async def update_datasources(updates: list[dict]) -> list:
     current datasourceConfiguration across every environment storage per entry, so you
     can change just `url` or `authentication.password` without re-sending the whole
     config. The Redux datasource list is refetched once at the end."""
+    reject_redacted(updates or [])
     await ensure_ready()
     raw = await client.run_snippet(
         UPDATE_DATASOURCES_JS,
         json_constants={"UPDATES": updates or []},
     )
-    return raw if isinstance(raw, list) else []
+    return _as_list(raw)
 
 
 @mcp.tool()
 async def delete_datasources(datasource_ids: list[str]) -> list:
-    """Delete multiple datasources in one tool call."""
-    await ensure_ready()
-    raw = await client.run_snippet(
-        DELETE_DATASOURCES_JS,
-        json_constants={"DATASOURCE_IDS": datasource_ids or []},
-    )
-    return raw if isinstance(raw, list) else []
+    """Delete multiple datasources in one tool call. Returns per entry
+    `{id, name, deleted: true}`, confirmed in the editor, or `{id, error}`."""
+    return await _delete_entities("datasource", datasource_ids)
 
 
 @mcp.tool()
@@ -2469,7 +2523,7 @@ async def dump_state(verbose: bool = False, sections: list[str] | None = None) -
         DUMP_STATE_JS,
         json_constants={"VERBOSE": verbose, "SECTIONS": sections or []},
     )
-    return raw if isinstance(raw, dict) else {"raw": raw}
+    return _as_dict(raw)
 
 
 @mcp.tool()
@@ -2478,7 +2532,7 @@ async def list_themes() -> list:
     custom themes. Each entry has id, name, displayName, and isSystemTheme."""
     await ensure_ready()
     raw = await client.run_snippet(LIST_THEMES_JS)
-    return raw if isinstance(raw, list) else []
+    return _as_list(raw)
 
 
 @mcp.tool()
@@ -2488,7 +2542,7 @@ async def get_current_theme() -> dict:
     bind to via {{appsmith.theme.*}}."""
     await ensure_ready()
     raw = await client.run_snippet(GET_CURRENT_THEME_JS)
-    return raw if isinstance(raw, dict) else {"raw": raw}
+    return _as_dict(raw)
 
 
 @mcp.tool()
@@ -2499,7 +2553,7 @@ async def set_theme(theme_id: str) -> dict:
         SET_THEME_JS,
         json_constants={"THEME_ID": theme_id},
     )
-    return raw if isinstance(raw, dict) else {"raw": raw}
+    return _as_dict(raw)
 
 
 @mcp.tool()
@@ -2511,7 +2565,7 @@ async def save_custom_theme(name: str) -> dict:
         SAVE_CUSTOM_THEME_JS,
         json_constants={"NAME": name},
     )
-    return raw if isinstance(raw, dict) else {"raw": raw}
+    return _as_dict(raw)
 
 
 @mcp.tool()
@@ -2524,7 +2578,7 @@ async def delete_custom_themes(themes: list[dict]) -> list:
         DELETE_CUSTOM_THEMES_JS,
         json_constants={"THEMES": themes or []},
     )
-    return raw if isinstance(raw, list) else []
+    return _as_list(raw)
 
 
 @mcp.tool()
@@ -2537,7 +2591,7 @@ async def update_theme(properties: dict) -> dict:
         UPDATE_THEME_JS,
         json_constants={"PROPERTIES": properties or {}},
     )
-    return raw if isinstance(raw, dict) else {"raw": raw}
+    return _as_dict(raw)
 
 
 @mcp.tool()
@@ -2587,6 +2641,9 @@ async def get_widget_schema(widget_type: str, property_name: str | None = None) 
     return {"widgetType": widget_type, "property": property_name, **prop}
 
 
+COLUMN_CONSTANTS = {"COLUMN_PROPS": sorted(TABLE_COLUMN_PROPS), "COLUMN_EVENTS": COLUMN_EVENT_BY_TYPE}
+
+
 @mcp.tool()
 async def manage_table_columns(
     widget_id: str,
@@ -2606,9 +2663,11 @@ async def manage_table_columns(
     - `configure`: tidy existing columns declaratively, no dotted paths:
       `[{"id", "label"?, "width"?, "align"?: "LEFT"|"CENTER"|"RIGHT", "hidden"?: bool,
       "columnType"?, "editable"?, "currencyCode"?, "decimals"?, "dateInputFormat"?,
-      "dateOutputFormat"?}]`. Replaces the ~20-key dotted-path block. Ids that don't exist yet
-      come back in `ignored` (primaryColumns only exists once the table has data — use
-      `from_schema` or connect_widget_data).
+      "dateOutputFormat"?, <any other column property or on* handler>}]`. Replaces the ~20-key
+      dotted-path block; `add` takes the same keys. Ids that don't exist yet, keys that are not a
+      column property and handlers that column type never fires come back in `ignored`
+      (primaryColumns only exists once the table has data — use `from_schema` or
+      connect_widget_data).
     - `hide_unlisted`: hide every column not named in `configure`/`from_schema` — the "show
       only these" shortcut.
     - `from_schema`: seed columns before any data exists (a data-bound table only materializes
@@ -2676,10 +2735,11 @@ async def manage_table_columns(
             "CONFIGURE": configure or [],
             "FROM_SCHEMA": from_schema or [],
             "HIDE_UNLISTED": bool(hide_unlisted),
+            **COLUMN_CONSTANTS,
         },
         js_helpers=PERSIST,
     )
-    return raw if isinstance(raw, dict) else {"raw": raw}
+    return _as_dict(raw)
 
 
 @mcp.tool()
@@ -2707,8 +2767,8 @@ async def connect_widget_data(
     "align"?, "hidden"?, "currencyCode"?, "decimals"?, "dateInputFormat"?, "dateOutputFormat"?}]`
     refines the generated columns (currency defaults to BRL with 2 decimals) and sets their order
     first; `hide_unlisted` hides every data column not listed.
-    When the editor has no result yet, a read-only SELECT is run once to learn the columns (a
-    query that could write is never run).
+    When the editor has no result yet, the query is run once to learn the columns, if the
+    read-only policy of execute_queries allows it (one that could write is never run).
 
     Selects: pass `label_field` / `value_field` (query column names) → `optionLabel`/`optionValue`;
     the sample default selection is cleared.
@@ -2727,6 +2787,7 @@ async def connect_widget_data(
                 "LABEL_FIELD": label_field,
                 "VALUE_FIELD": value_field,
                 "SAMPLE": sample,
+                **COLUMN_CONSTANTS,
             },
             js_helpers=WIDGET_WRITE,
         )
@@ -2736,18 +2797,14 @@ async def connect_widget_data(
         # The table needs one result to generate its columns. Run the query only when it passes
         # the read-only execution policy; never execute anything that could write.
         sample, note, res = [], None, None
-        if raw.get("readOnly") and raw.get("instanceId"):
-            decisions, allowed = await _assess_instances([raw["instanceId"]])
-            if allowed:
-                res = await _instances("run", {"instances": allowed})
-            else:
-                note = f"{query} was not run to read its columns: {decisions[0][1]['error']} — pass `columns`"
-        elif raw.get("readOnly"):
-            decisions, allowed = await _assess_queries([raw["queryId"]])
-            if allowed:
-                res = await client.run_snippet(EXECUTE_QUERIES_JS, json_constants={"ACTION_IDS": allowed, "AWAIT_EVAL": True})
-            else:
-                note = f"{query} was not run to read its columns: {decisions[0][1]['error']} — pass `columns`"
+        instance = raw.get("instanceId")
+        decisions, allowed = await (_assess_instances([instance]) if instance else _assess_queries([raw["queryId"]]))
+        if not allowed:
+            note = f"{query} was not run to read its columns: {decisions[0][1]['error']} — pass `columns`"
+        elif instance:
+            res = await _instances("run", {"instances": allowed})
+        else:
+            res = await client.run_snippet(EXECUTE_QUERIES_JS, json_constants={"ACTION_IDS": allowed, "AWAIT_EVAL": True})
         if res is not None:
             first = res[0] if isinstance(res, list) and res else {}
             if isinstance(first.get("body"), list):
@@ -2756,8 +2813,8 @@ async def connect_widget_data(
                 note = f"running {query} to read its columns failed: {first.get('error')}"
         raw = await run(sample)
         if note and isinstance(raw, dict):
-            raw["warning"] = note
-    return raw if isinstance(raw, dict) else {"raw": raw}
+            raw["warning"] = "; ".join(filter(None, (note, raw.get("warning"))))
+    return _as_dict(raw)
 
 
 @mcp.tool()
@@ -2770,7 +2827,8 @@ async def manage_tabs(
     """Add, remove, or reorder tabs on a TABS_WIDGET. Each `add` entry is `{"label"?: str}`
     — Appsmith generates the tab id and creates the child Canvas; if `label` is given
     it overrides the auto-generated "Tab N". `remove` is a list of tab ids. `reorder`
-    is the desired full list of tab ids in order."""
+    is the desired full list of tab ids in order. Removing the default tab makes the first
+    one left the default (reported in `defaultTab`)."""
     await ensure_ready()
     await require_grid("manage_tabs")
     raw = await client.run_snippet(
@@ -2783,7 +2841,7 @@ async def manage_tabs(
         },
         js_helpers=PERSIST,
     )
-    return raw if isinstance(raw, dict) else {"raw": raw}
+    return _as_dict(raw)
 
 
 @mcp.tool()
@@ -2805,7 +2863,7 @@ async def get_js_objects(js_object_ids: list[str] | None = None) -> list:
         GET_JS_OBJECTS_JS,
         json_constants={"IDS": js_object_ids or []},
     )
-    return raw if isinstance(raw, list) else []
+    return _as_list(raw)
 
 
 @mcp.tool()
@@ -2814,17 +2872,19 @@ async def patch_js_objects(edits: list[dict]) -> list:
 
     Each edit is `{"target_id", "old", "new", "replace_all"?}` where `target_id`
     is a JS object id. `old` is matched literally; if it occurs more than once the
-    edit fails unless `replace_all` is true (then every occurrence is replaced).
+    edit fails unless `replace_all` is true (then every occurrence is replaced). Several edits
+    of the same object build on each other, in order. The object must belong to the open page.
 
-    Per-edit result reports `replacements` (count) or an `error` (target not
-    found / `old` not found / ambiguous match)."""
+    Per-edit result reports `replacements` (count), `functionNames` and `persisted` (true only
+    once the server has the new code), or an `error` (target not found / on another page / `old`
+    not found / ambiguous match / save not confirmed)."""
     await ensure_ready()
     raw = await client.run_snippet(
         PATCH_JS_OBJECTS_JS,
-        json_constants={"EDITS": edits or []},
-        wait_for_save=True,
+        json_constants={"EDITS": edits or [], "SAVE_WAIT_MS": JS_SAVE_WAIT_MS},
+        timeout=_batch_timeout(edits, JS_SAVE_WAIT_MS),
     )
-    return raw if isinstance(raw, list) else []
+    return _as_list(raw)
 
 
 @mcp.tool()
@@ -2873,15 +2933,20 @@ async def patch_widget_code(edits: list[dict]) -> list:
     for fld in raw.get("fields") or []:
         updates.setdefault(fld["widget_id"], {})[fld["field"]] = format_source(fld["field"], fld["value"])
     if updates:
-        await client.run_snippet(
+        written = await client.run_snippet(
             SYNC_WIDGET_SOURCE_JS,
             json_constants={"WIDGETS": [{"widget_id": wid, "srcDoc": sd} for wid, sd in updates.items()]},
             js_helpers=PERSIST,
             wait_for_save=True,
         )
+        outcome = {w.get("widget_id"): w for w in _as_list(written)}
         for r in results:
             if "error" not in r and r.get("widget_id") in updates:
-                r["synced"] = True
+                saved = outcome.get(r["widget_id"], {})
+                if saved.get("synced"):
+                    r["synced"] = True
+                else:
+                    r["error"] = saved.get("error") or "the save was not confirmed"
     return results
 
 
@@ -2918,7 +2983,7 @@ async def set_custom_widget_code(
         js_helpers=PERSIST,
         wait_for_save=True,
     )
-    return raw if isinstance(raw, list) else []
+    return _as_list(raw)
 
 
 @mcp.tool()
@@ -2949,7 +3014,7 @@ async def sync_custom_widget(
         js_helpers=PERSIST,
         wait_for_save=True,
     )
-    return raw if isinstance(raw, dict) else {"raw": raw}
+    return _as_dict(raw)
 
 
 @mcp.tool()
@@ -3004,7 +3069,8 @@ async def create_custom_widget(
     background (`borderWidth:0`, `boxShadow:"none"`, `backgroundColor` bound to the theme) so it
     doesn't get the default white frame. Seeded source is written to both `srcDoc` and
     `uncompiledSrcDoc` so a reload can't revert it (`synced: true`).
-    Returns `{widgetId, widgetName, type, parent, columns, rows, measuredHeightPx, synced}`.
+    Returns `{widgetId, widgetName, type, parent, columns, rows, measuredHeightPx, persisted,
+    synced}`, or `synced: false` plus an `error` when the page was not saved.
 
     **Responsive (Anvil) pages** get a `WDS_CUSTOM_WIDGET`, added with the same drop action as
     `add_widgets` (it saves the page itself). Place it with `parent_id` (a Zone, Section,
@@ -3059,16 +3125,16 @@ async def create_custom_widget(
             "PARENT_ID": parent_id, "PROPS": props, "NAME": name, "SRC": src, "SEED": seed,
             "LEFT": left, "TOP": top, "COLUMNS": columns, "ROWS": rows,
         },
+        js_helpers=PERSIST,
         wait_for_save=True,
     )
-    await _wait_for_editor_save()
-    return raw if isinstance(raw, dict) else {"raw": raw}
+    return _as_dict(raw)
 
 
 @mcp.tool()
 async def get_custom_widget(widget_id: str) -> dict:
     """Return a Custom Widget's full source (`srcDoc` html/css/js), `defaultModel`,
-    events, name, and grid position. Errors if the id is not a CUSTOM_WIDGET."""
+    events, name, and grid position. Errors if the id is not a custom widget."""
     await ensure_ready()
     # GET_WIDGET_JS closes over FIELDS and INCLUDE_SOURCE consts — inject both (with
     # include_source=true so srcDoc survives), else the snippet throws
@@ -3079,8 +3145,10 @@ async def get_custom_widget(widget_id: str) -> dict:
     )
     if not isinstance(raw, dict):
         return {"raw": raw}
-    if raw.get("type") != "CUSTOM_WIDGET":
-        return {"error": f"widget {widget_id} is {raw.get('type')}, not a CUSTOM_WIDGET"}
+    if raw.get("error"):
+        return raw
+    if raw.get("type") not in ("CUSTOM_WIDGET", "WDS_CUSTOM_WIDGET"):
+        return {"error": f"widget {widget_id} is {raw.get('type')}, not a custom widget"}
     return pick(raw, CUSTOM_WIDGET_FIELDS)
 
 
@@ -3135,8 +3203,7 @@ async def update_custom_widget(
             js_helpers=WIDGET_WRITE,
             wait_for_save=True,
         )
-        result["update"] = raw[0] if isinstance(raw, list) and raw else raw
-        result["synced"] = True
+        result["update"] = _first(raw)
     if triggers:
         # Wire event handlers in a SEPARATE update, AFTER `events` is declared, forcing the
         # keys into dynamicTriggerPathList (custom-widget event names need not start with
@@ -3152,16 +3219,9 @@ async def update_custom_widget(
             js_helpers=WIDGET_WRITE,
             wait_for_save=True,
         )
-        result["triggers"] = raw[0] if isinstance(raw, list) and raw else raw
-        result["synced"] = True
+        result["triggers"] = _first(raw)
     if name is not None:
-        raw = await client.run_snippet(
-            RENAME_WIDGETS_JS,
-            json_constants={"UPDATES": [{"widget_id": widget_id, "new_name": name}]},
-            js_helpers=PERSIST,
-            wait_for_save=True,
-        )
-        result["rename"] = raw[0] if isinstance(raw, list) and raw else raw
+        result["rename"] = _first(await _rename_widgets([{"widget_id": widget_id, "new_name": name}]))
     if any(v is not None for v in (left, top, columns, rows_for_bounds)):
         bounds = {"widget_id": widget_id}
         if left is not None:
@@ -3178,11 +3238,16 @@ async def update_custom_widget(
             js_helpers=PERSIST,
             wait_for_save=True,
         )
-        result["bounds"] = raw[0] if isinstance(raw, list) and raw else raw
-    if result:
-        await _wait_for_editor_save()
-        result["synced"] = True
-    return result or {"noop": True}
+        result["bounds"] = _first(raw)
+    steps = {k: v for k, v in result.items() if k != "rowsAppliedAsMinHeight"}
+    if not steps:
+        return {"noop": True}
+    failed = {k: (v or {}).get("error") or "the save was not confirmed" for k, v in steps.items()
+              if not isinstance(v, dict) or v.get("error") or not (v.get("persisted") or v.get("unchanged"))}
+    result["synced"] = not failed
+    if failed:
+        result["error"] = "; ".join(f"{step}: {error}" for step, error in failed.items())
+    return result
 
 
 @mcp.tool()
@@ -3195,11 +3260,22 @@ async def delete_custom_widget(widget_id: str) -> dict:
         js_helpers=PERSIST,
         wait_for_save=True,
     )
-    await _wait_for_editor_save()
-    result = raw[0] if isinstance(raw, list) and raw else {"raw": raw}
-    if isinstance(result, dict):
-        result["synced"] = True
-    return result
+    result = _as_dict(_first(raw))
+    return {**result, "synced": bool(result.get("persisted"))}
+
+
+def _js_body(tool: str, entry: dict, allowed: tuple[str, ...]) -> str:
+    """The source in a create/update entry. A missing body used to be written as an empty object,
+    so anything but a real one is refused, and so is a key that would be silently dropped."""
+    label = entry.get("name") or entry.get("js_object_id")
+    unknown = [k for k in entry if k not in allowed]
+    if unknown:
+        raise ValueError(f"{tool}: {label}: unknown key {', '.join(unknown)} (accepted: {', '.join(allowed)}); "
+                         "nothing was written")
+    body = entry.get("body")
+    if not isinstance(body, str) or not body.strip():
+        raise ValueError(f"{tool}: {label}: `body` must be the full source of the object; nothing was written")
+    return body
 
 
 @mcp.tool()
@@ -3208,12 +3284,12 @@ async def create_js_objects(objects: list[dict]) -> list:
     "function_names"?, "page_id"?}`. `body` is the full source (e.g.
     `export default { foo: () => 1, bar: () => 2 }`). If `function_names` is omitted,
     the top-level function names in `body` are parsed automatically per entry. `page_id`
-    defaults to the currently open page. Waits for each create to land and returns its
-    real `id` (or null), so you can immediately execute_js_functions / patch_js_objects."""
-    await ensure_ready()
+    defaults to the currently open page; for another page the editor moves there (reported in
+    `warning`). Waits for each create to land and returns its real `id` (or null plus an
+    `error`), so you can immediately patch_js_objects."""
     resolved = []
     for o in objects or []:
-        body = o.get("body", "")
+        body = _js_body("create_js_objects", o, ("name", "body", "function_names", "page_id"))
         function_names = o.get("function_names")
         names = function_names if function_names is not None else parse_function_names(body)
         resolved.append({
@@ -3222,37 +3298,34 @@ async def create_js_objects(objects: list[dict]) -> list:
             "function_names": names,
             "page_id": o.get("page_id"),
         })
+    await ensure_ready()
     raw = await client.run_snippet(
         CREATE_JS_OBJECTS_JS,
-        json_constants={"OBJECTS": resolved},
+        json_constants={"OBJECTS": resolved, "WAIT_MS": SAGA_WAIT_MS},
     )
-    return raw if isinstance(raw, list) else []
+    return _as_list(raw)
 
 
 @mcp.tool()
 async def delete_js_objects(js_object_ids: list[str]) -> list:
-    """Delete multiple JS objects in one tool call."""
-    await ensure_ready()
-    raw = await client.run_snippet(
-        DELETE_JS_OBJECTS_JS,
-        json_constants={"COLLECTION_IDS": js_object_ids or []},
-    )
-    return raw if isinstance(raw, list) else []
+    """Delete multiple JS objects in one tool call. Returns per entry
+    `{id, name, deleted: true}`, confirmed in the editor, or `{id, error}`."""
+    return await _delete_entities("js_object", js_object_ids)
 
 
 @mcp.tool()
 async def update_js_objects(updates: list[dict]) -> list:
     """Replace the source of multiple JS objects in one tool call. Each entry is
-    `{"js_object_id", "body", "function_names"?}`. Appsmith re-parses each body into its
-    member functions (adding/removing them) and persists — this tool waits for that
-    re-parse to land before returning, so a follow-up execute_js_functions won't hit the
-    stale version (no more delete+create workaround). If `function_names` is omitted, the
-    top-level names are parsed from `body` and used to confirm the re-parse settled. Returns
-    per-object `{id, name, functionNames, persisted}` (or `warning` if it didn't settle)."""
-    await ensure_ready()
+    `{"js_object_id", "body", "function_names"?}`; `body` is the complete new source (an entry
+    without it, or with a key the tool does not know, is refused before anything is written).
+    The object must belong to the open page. Appsmith saves the body and re-parses it into its
+    member functions (adding/removing them); this tool waits for both. If `function_names` is
+    omitted, the top-level names are parsed from `body` and used to confirm the re-parse.
+    Returns per-object `{id, name, functionNames, persisted}` — `persisted` is true only once
+    the server has the new code — plus `error` or `warning` when something did not land."""
     resolved = []
     for u in updates or []:
-        body = u.get("body", "")
+        body = _js_body("update_js_objects", u, ("js_object_id", "body", "function_names"))
         fns = u.get("function_names")
         names = fns if fns is not None else parse_function_names(body)
         resolved.append({
@@ -3260,13 +3333,15 @@ async def update_js_objects(updates: list[dict]) -> list:
             "body": body,
             "function_names": names,
         })
+    await ensure_ready()
     raw = await client.run_snippet(
         UPDATE_JS_OBJECTS_JS,
-        json_constants={"UPDATES": resolved},
+        json_constants={"UPDATES": resolved, "SAVE_WAIT_MS": JS_SAVE_WAIT_MS},
+        timeout=_batch_timeout(resolved, JS_SAVE_WAIT_MS),
     )
     if isinstance(raw, dict) and raw.get("refused"):
         raise ValueError(raw["refused"])
-    return raw if isinstance(raw, list) else []
+    return _as_list(raw)
 
 
 @mcp.tool()
@@ -3281,7 +3356,7 @@ async def execute_js_functions(executions: list[dict]) -> list:
             "ok": False,
             "blocked": True,
             "error": (
-                "Execução bloqueada: funções JavaScript podem produzir efeitos colaterais."
+                "Execution blocked: JavaScript functions can have side effects."
             ),
         }
         for item in (executions or [])
@@ -3298,8 +3373,8 @@ async def run_command(snippet: str) -> dict:
         "ok": False,
         "blocked": True,
         "error": (
-            "Execução bloqueada: JavaScript arbitrário pode contornar "
-            "a política somente leitura."
+            "Execution blocked: arbitrary JavaScript could bypass "
+            "the read-only policy."
         ),
     }
 
@@ -3438,9 +3513,11 @@ async def _preview_tab(tabs_id: str, tab: str) -> Image:
         raise ValueError(res["error"] + avail)
     original = res.get("original")
     real_id = res.get("widgetId")
-    data = None
+    data = not_restored = None
     try:
-        await _persist_layout()
+        saved = await _persist_layout()
+        if not saved.get("persisted"):
+            raise RuntimeError(f"preview_hidden: could not switch the tab for the screenshot: {saved.get('error')}")
         await _reload_editor()
         await client.run_snippet(SETTLE_JS)
         data = await client.capture_screenshot()
@@ -3450,10 +3527,15 @@ async def _preview_tab(tabs_id: str, tab: str) -> Image:
                 SET_DEFAULT_TAB_JS,
                 json_constants={"WIDGET_ID": real_id, "VALUE": original, "RESOLVE": False},
             )
-            await _persist_layout()
+            restored = await _persist_layout()
+            if not restored.get("persisted"):
+                not_restored = restored.get("error") or "save not confirmed"
             await _reload_editor()
-        except Exception:
-            pass
+        except Exception as e:
+            not_restored = str(e)
+    if not_restored:
+        raise RuntimeError(f"preview_hidden: the default tab may still be the previewed one ({not_restored}). "
+                           f"Put it back with update_widgets: {real_id}.defaultTab = {original!r}")
     if not data:
         raise RuntimeError("no screenshot captured")
     return Image(data=base64.b64decode(data), format="png")
@@ -3512,7 +3594,7 @@ async def get_render_health() -> dict:
     Call this before telling anyone a screen is finished."""
     await ensure_ready()
     raw = await client.run_snippet(RENDER_HEALTH_JS)
-    return raw if isinstance(raw, dict) else {"raw": raw}
+    return _as_dict(raw)
 
 
 def _dsl_summary(node: dict | None) -> dict | None:
@@ -3626,7 +3708,7 @@ async def import_page(
         json_constants={"DSL": dsl, "PAGE_ID": page_id},
         wait_for_save=True,
     )
-    return raw if isinstance(raw, dict) else {"raw": raw}
+    return _as_dict(raw)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -3662,7 +3744,7 @@ async def list_packages(workspace_id: str | None = None) -> list:
     (`UI`: UI modules). Returns `[{id, name, type, lastPublishedAt, modifiedAt, gitConnected,
     gitRepo?}]`. `workspace_id` defaults to the current workspace."""
     raw = await _packages("list", {"workspace_id": workspace_id})
-    return raw if isinstance(raw, list) else [raw]
+    return _as_list(raw)
 
 
 @mcp.tool()
@@ -3671,7 +3753,7 @@ async def get_package(package_id: str) -> dict:
     JS_MODULE | UI_MODULE), moduleUUID, inputs:[{name, default}], outputs:[{name, value}],
     editorUrl}]}`. Open a module with `open_module` to edit its query/JS/widgets."""
     raw = await _packages("get", {"package_id": package_id})
-    return raw if isinstance(raw, dict) else {"raw": raw}
+    return _as_dict(raw)
 
 
 @mcp.tool()
@@ -3692,16 +3774,10 @@ async def open_module(package_id: str, module_id: str, timeout: int = 40) -> dic
     if not mod:
         return {"error": f"module {module_id} not found in package {package_id}", "package": info}
     await _reload_editor(mod["editorUrl"])
-    # The Redux store exists before the package editor finishes setting the module up; writing
-    # earlier would target no module (queries would even ask for a pageId). Wait for it.
-    ctx = None
-    for _ in range(max(1, int(timeout * 2))):
-        ctx = await client.run_snippet(GET_BUILD_CONTEXT_JS, js_helpers=LAYOUT)
-        if (isinstance(ctx, dict) and ctx.get("context") == "module" and ctx.get("moduleId") == module_id
-                and ctx.get("ready")):
-            if mod["type"] != "UI_MODULE" or ctx.get("rootChildren"):
-                return {"opened": mod["name"], "type": mod["type"], "url": mod["editorUrl"], "context": ctx}
-        await asyncio.sleep(0.5)
+    loaded, ctx = await _wait_for_editor(timeout, lambda c: c.get("context") == "module" and c.get("moduleId") == module_id
+                                         and (mod["type"] != "UI_MODULE" or c.get("rootChildren")))
+    if loaded:
+        return {"opened": mod["name"], "type": mod["type"], "url": mod["editorUrl"], "context": ctx}
     return {"error": f"module editor did not finish loading {mod['name']} in {timeout}s — retry open_module",
             "url": mod["editorUrl"], "context": ctx}
 
@@ -3715,7 +3791,7 @@ async def create_package(name: str, type: str = "CODE", module_name: str | None 
     the dashboard's "New UI package" does. Returns the package summary."""
     raw = await _packages("create", {"name": name, "type": type.upper(), "module_name": module_name,
                                      "workspace_id": workspace_id})
-    return raw if isinstance(raw, dict) else {"raw": raw}
+    return _as_dict(raw)
 
 
 @mcp.tool()
@@ -3732,7 +3808,7 @@ async def create_modules(package_id: str, modules: list[dict]) -> list:
     `inputs` = `[{"name", "default"?}]`; `outputs` (UI) = `[{"name", "value": "{{widget.prop}}"}]`.
     Returns `[{id, name, type, moduleUUID}|{name, error}]`."""
     raw = await _packages("create_modules", {"package_id": package_id, "modules": modules or []})
-    return raw if isinstance(raw, list) else [raw]
+    return _as_list(raw)
 
 
 @mcp.tool()
@@ -3744,7 +3820,7 @@ async def update_module(module_id: str, name: str | None = None, inputs: list | 
     refactor (references are rewritten). Publish afterwards for apps to see it."""
     raw = await _packages("update_module", {"module_id": module_id, "name": name,
                                             "inputs": inputs, "outputs": outputs})
-    return raw if isinstance(raw, dict) else {"raw": raw}
+    return _as_dict(raw)
 
 
 @mcp.tool()
@@ -3755,7 +3831,7 @@ async def publish_package(package_id: str, confirm: bool = False) -> dict:
     Git-connected packages also need a commit through Appsmith's Git panel (reported as `warning`).
     Returns `{package, published, lastPublishedVersion}`."""
     raw = await _packages("publish", {"package_id": package_id}, confirm=confirm)
-    return raw if isinstance(raw, dict) else {"raw": raw}
+    return _as_dict(raw)
 
 
 @mcp.tool()
@@ -3766,7 +3842,7 @@ async def list_module_instances() -> dict:
     (see update_app_packages). Query instances are used like queries (`{{name.data}}`,
     `{{name.run()}}`); JS instances like JS objects (`{{name.fn()}}`)."""
     raw = await _instances("list", {})
-    return raw if isinstance(raw, dict) else {"raw": raw}
+    return _as_dict(raw)
 
 
 @mcp.tool()
@@ -3788,7 +3864,7 @@ async def add_module_instances(instances: list[dict]) -> list:
             f"add_module_instances: refused UI module instance(s) {names} on this responsive (Anvil) "
             f"page; nothing was added. {ANVIL_MODULE_HINT} Query and JS modules can be added."
         )
-    return raw if isinstance(raw, list) else [raw]
+    return _as_list(raw)
 
 
 @mcp.tool()
@@ -3824,7 +3900,7 @@ async def update_module_instances(updates: list[dict]) -> list:
     `{"instance": <name|id>, "inputs": {<input>: <value or {{binding}}>}}` — merged into the
     current inputs."""
     raw = await _instances("update", {"updates": updates or []})
-    return raw if isinstance(raw, list) else [raw]
+    return _as_list(raw)
 
 
 @mcp.tool()
@@ -3832,7 +3908,7 @@ async def delete_module_instances(instances: list[str]) -> list:
     """Remove module instances (by name or id) from the current page; a UI instance's module widget
     is removed with it."""
     raw = await _instances("delete", {"instances": instances or []})
-    return raw if isinstance(raw, list) else [raw]
+    return _as_list(raw)
 
 
 @mcp.tool()
@@ -3846,7 +3922,7 @@ async def delete_packages(package_ids: list[str], confirm: bool = False) -> list
             "every app that still uses its modules. List them with list_module_instances first."
         )
     raw = await _packages("delete_package", {"ids": package_ids})
-    return raw if isinstance(raw, list) else [raw]
+    return _as_list(raw)
 
 
 @mcp.tool()
@@ -3860,7 +3936,7 @@ async def delete_modules(module_ids: list[str], confirm: bool = False) -> list:
             "every app that uses it."
         )
     raw = await _packages("delete_module", {"ids": module_ids})
-    return raw if isinstance(raw, list) else [raw]
+    return _as_list(raw)
 
 
 @mcp.tool()
@@ -3869,7 +3945,7 @@ async def update_app_packages() -> dict:
     editor's "update packages" action). No-op when already up to date. Returns
     `{before, after, instancesUpdated}` — then refresh_page."""
     raw = await _instances("pull", {})
-    return raw if isinstance(raw, dict) else {"raw": raw}
+    return _as_dict(raw)
 
 
 # ---- workflows --------------------------------------------------------------------------------
@@ -3892,7 +3968,7 @@ async def list_workflows(workspace_id: str | None = None) -> list:
     `workspace_id` defaults to the workspace of what is open in the editor. The webhook URL is never
     listed (it carries an API key); see `set_workflow_webhook`."""
     raw = await _workflows("list", {"workspace_id": workspace_id})
-    return raw if isinstance(raw, list) else [raw]
+    return _as_list(raw)
 
 
 @mcp.tool()
@@ -3902,7 +3978,7 @@ async def get_workflow(workflow_id: str) -> dict:
     pluginPackageName, datasourceName, actionConfiguration, updatedAt}]}`. Literal credential headers are redacted. To edit its
     logic or queries, `open_workflow` and use the regular JS object / query tools."""
     raw = await _workflows("get", {"workflow_id": workflow_id})
-    return raw if isinstance(raw, dict) else {"raw": raw}
+    return _as_dict(raw)
 
 
 @mcp.tool()
@@ -3950,7 +4026,7 @@ async def deploy_workflow(workflow_id: str) -> dict:
                                         "(set_workflow_schedule_state)."}
     raw = await _workflows("deploy", {"workflow_id": workflow_id})
     if not isinstance(raw, dict) or raw.get("error") or not raw.get("deployed"):
-        return raw if isinstance(raw, dict) else {"raw": raw}
+        return _as_dict(raw)
     # A deploy right after a save can publish the draft before that save (seen live): check it
     # against the draft in the export and deploy once more if it is behind.
     check = await _workflows("deploy_check", {"workflow_id": workflow_id})
@@ -3983,7 +4059,7 @@ async def set_workflow_webhook(workflow_id: str, enabled: bool, regenerate: bool
         raise ValueError("set_workflow_webhook: regenerate=true needs enabled=true.")
     raw = await _workflows("webhook", {"workflow_id": workflow_id, "enabled": bool(enabled),
                                        "regenerate": bool(regenerate)})
-    return raw if isinstance(raw, dict) else {"raw": raw}
+    return _as_dict(raw)
 
 # ---- workflow runs ---------------------------------------------------------------------------
 # A run executes every query the workflow reaches, so it gets the same read-only policy as
@@ -4152,7 +4228,7 @@ async def trigger_workflow(workflow_id: str, data: dict | None = None) -> dict:
         return blocked
     raw = await _workflows("run_start", {"workflow_id": workflow_id, "mode": "PUBLISHED", "data": data or {}})
     if not isinstance(raw, dict) or raw.get("error"):
-        return raw if isinstance(raw, dict) else {"raw": raw}
+        return _as_dict(raw)
     if raw.get("workflowRunId"):
         return {"workflowRunId": raw["workflowRunId"]}
     return {"started": True, "workflowRunId": None,
@@ -4183,14 +4259,14 @@ async def get_workflow_run(workflow_id: str, run_id: str) -> dict:
     """One run in detail: `{runId, mode, status, startedAt, endedAt, steps: [{status, at,
     description}], logs, result?, error?}`."""
     raw = await _workflows("run", {"workflow_id": workflow_id, "run_id": run_id})
-    return raw if isinstance(raw, dict) else {"raw": raw}
+    return _as_dict(raw)
 
 
 @mcp.tool()
 async def terminate_workflow_run(workflow_id: str, run_id: str) -> dict:
     """Stop a running run. Returns `{runId, terminated, status}` read back after the stop."""
     raw = await _workflows("terminate", {"workflow_id": workflow_id, "run_id": run_id})
-    return raw if isinstance(raw, dict) else {"raw": raw}
+    return _as_dict(raw)
 
 @mcp.tool()
 async def list_workflow_requests(workflow_id: str | None = None, workspace_id: str | None = None) -> list:
@@ -4199,7 +4275,7 @@ async def list_workflow_requests(workflow_id: str | None = None, workspace_id: s
     metadata, createdAt}]`. Without `workflow_id`, every workflow of the workspace that has
     requests."""
     raw = await _workflows("requests", {"workflow_id": workflow_id, "workspace_id": workspace_id})
-    return raw if isinstance(raw, list) else [raw]
+    return _as_list(raw)
 
 
 @mcp.tool()
@@ -4230,7 +4306,7 @@ async def resolve_workflow_request(request_id: str, resolution: str, payload: di
     raw = await _workflows("resolve", {"request_id": request_id, "workflow_id": req["workflowId"],
                                        "resolution": resolution, "resolutions": req["resolutions"],
                                        "payload": payload})
-    return raw if isinstance(raw, dict) else {"raw": raw}
+    return _as_dict(raw)
 
 _CRON_FIELD = re.compile(r"^[0-9A-Za-z*?,/\-]+$")
 
@@ -4247,7 +4323,7 @@ def _check_cron(cron: str) -> str:
 async def list_workflow_schedules(workflow_id: str) -> list:
     """The workflow's scheduled triggers: `[{scheduleId, name, enabled, cron, timezone, data}]`."""
     raw = await _workflows("schedules", {"workflow_id": workflow_id})
-    return raw if isinstance(raw, list) else [raw]
+    return _as_list(raw)
 
 
 @mcp.tool()
@@ -4269,7 +4345,7 @@ async def set_workflow_schedule(workflow_id: str, cron: str, timezone: str = "UT
     raw = await _workflows("schedule_save", {
         "workflow_id": workflow_id, "schedule_id": schedule_id, "cron": cron, "timezone": timezone,
         "message": json.dumps(data if data is not None else {}), "enabled": bool(enabled), "name": name})
-    return raw if isinstance(raw, dict) else {"raw": raw}
+    return _as_dict(raw)
 
 
 @mcp.tool()
@@ -4282,7 +4358,7 @@ async def set_workflow_schedule_state(workflow_id: str, schedule_id: str, enable
             return blocked
     raw = await _workflows("schedule_state", {"workflow_id": workflow_id, "schedule_id": schedule_id,
                                               "enabled": bool(enabled)})
-    return raw if isinstance(raw, dict) else {"raw": raw}
+    return _as_dict(raw)
 
 
 @mcp.tool()
@@ -4290,7 +4366,7 @@ async def export_workflow(workflow_id: str) -> dict:
     """The workflow as the editor exports it (its JSON file: workflow, JS, queries). Literal
     credential headers are redacted. Feed it to `import_workflow` to copy the workflow."""
     raw = await _workflows("export", {"workflow_id": workflow_id})
-    return raw if isinstance(raw, dict) else {"raw": raw}
+    return _as_dict(raw)
 
 
 @mcp.tool()
@@ -4305,8 +4381,8 @@ async def import_workflow(workflow_json: dict | str, workspace_id: str | None = 
     (`[REDACTED]`) come back literally: fix them after."""
     try:
         data = json.loads(workflow_json if isinstance(workflow_json, str) else json.dumps(workflow_json))
-    except ValueError:
-        raise ValueError("import_workflow: workflow_json is not JSON (pass what export_workflow returned).")
+    except ValueError as e:
+        raise ValueError("import_workflow: workflow_json is not JSON (pass what export_workflow returned).") from e
     if workflow_id and not confirm:
         current = await get_workflow(workflow_id)
         if current.get("error") and not current.get("name"):
@@ -4317,7 +4393,7 @@ async def import_workflow(workflow_json: dict | str, workspace_id: str | None = 
                                       "target_workflow_id": workflow_id})
     if isinstance(raw, dict) and turned_off and not raw.get("error"):
         raw = {**raw, "schedulesTurnedOff": turned_off}
-    return raw if isinstance(raw, dict) else {"raw": raw}
+    return _as_dict(raw)
 
 
 def _schedules_off(node) -> list[str]:
@@ -4341,7 +4417,7 @@ async def create_workflow_approval_page(workflow_id: str, application_id: str | 
     approval requests and resolves them. Returns `{pageId, pageName, applicationId, persisted}`;
     `refresh_page` to see the page in the editor."""
     raw = await _workflows("approval_page", {"workflow_id": workflow_id, "application_id": application_id})
-    return raw if isinstance(raw, dict) else {"raw": raw}
+    return _as_dict(raw)
 
 @mcp.tool()
 async def open_workflow(workflow_id: str, timeout: int = 40) -> dict:
@@ -4355,13 +4431,10 @@ async def open_workflow(workflow_id: str, timeout: int = 40) -> dict:
         return raw if isinstance(raw, dict) else {"error": "could not build the workflow editor URL"}
     url = raw["url"]
     await _reload_editor(url)
-    ctx = None
-    for _ in range(max(1, int(timeout * 2))):
-        ctx = await client.run_snippet(GET_BUILD_CONTEXT_JS, js_helpers=LAYOUT)
-        if (isinstance(ctx, dict) and ctx.get("context") == "workflow"
-                and ctx.get("workflowId") == workflow_id and ctx.get("ready")):
-            return {"opened": ctx.get("workflowName"), "url": url, "context": ctx}
-        await asyncio.sleep(0.5)
+    loaded, ctx = await _wait_for_editor(
+        timeout, lambda c: c.get("context") == "workflow" and c.get("workflowId") == workflow_id)
+    if loaded:
+        return {"opened": ctx.get("workflowName"), "url": url, "context": ctx}
     return {"error": f"workflow editor did not finish loading {workflow_id} in {timeout}s — retry open_workflow",
             "url": url, "context": ctx}
 
@@ -4370,7 +4443,7 @@ async def open_workflow(workflow_id: str, timeout: int = 40) -> dict:
 async def rename_workflow(workflow_id: str, name: str) -> dict:
     """Rename a workflow. Returns `{id, name, persisted}` read back from the server."""
     raw = await _workflows("rename", {"workflow_id": workflow_id, "name": name})
-    return raw if isinstance(raw, dict) else {"raw": raw}
+    return _as_dict(raw)
 
 
 @mcp.tool()
@@ -4382,26 +4455,11 @@ async def delete_workflows(workflow_ids: list[str], confirm: bool = False):
     raw = await _workflows("delete", {"ids": workflow_ids}, confirm=confirm)
     if not confirm and isinstance(raw, list):
         return {"confirmed": False, "wouldDelete": raw}
-    return raw if isinstance(raw, list) else [raw]
+    return _as_list(raw)
 
 
 def main():
-    atexit.register(_shutdown)
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        try:
-            signal.signal(sig, lambda *_: (_shutdown(), exit(0)))
-        except Exception:
-            pass
     mcp.run()
-
-
-def _shutdown():
-    if client.ws is None:
-        return
-    try:
-        asyncio.run(client.close())
-    except Exception:
-        pass
 
 
 if __name__ == "__main__":

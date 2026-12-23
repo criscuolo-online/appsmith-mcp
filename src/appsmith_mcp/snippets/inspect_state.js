@@ -1,36 +1,6 @@
 (() => {
     const state = window.__store.getState();
-    const redacted = "[REDACTED]";
-    const normalizeKey = key => String(key || "").toLowerCase().replace(/[^a-z0-9]/g, "");
-    const isSensitiveKey = key => {
-        const normalized = normalizeKey(key);
-        return normalized === "authorization"
-            || normalized === "proxyauthorization"
-            || normalized === "apikey"
-            || normalized === "xapikey"
-            || normalized === "password"
-            || normalized === "clientsecret"
-            || normalized === "servicerolekey"
-            || normalized === "privatekey"
-            || normalized.endsWith("token")
-            || normalized.endsWith("password")
-            || normalized.endsWith("secret");
-    };
-    const redact = (value, keyHint = "") => {
-        if (isSensitiveKey(keyHint)) return redacted;
-        if (Array.isArray(value)) return value.map(item => redact(item));
-        if (value && typeof value === "object") {
-            const isSensitiveHeader = typeof value.key === "string" && isSensitiveKey(value.key);
-            const out = {};
-            for (const [key, child] of Object.entries(value)) {
-                out[key] = isSensitiveHeader && key === "value"
-                    ? redacted
-                    : redact(child, key);
-            }
-            return out;
-        }
-        return value;
-    };
+    /*@include _redact*/
 
     if (MODE === "get_store") {
         const source = state.evaluations?.tree?.appsmith?.store || {};
@@ -42,8 +12,8 @@
         return { store };
     }
 
-    if (MODE === "eval_value") {
-        const path = String(ARG?.path || "").trim();
+    const evalPath = raw => {
+        const path = String(raw || "").trim();
         if (!path || !/^[A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*|\[\d+\])*$/.test(path)) {
             return { path, found: false, error: "path must contain only property names and numeric indexes" };
         }
@@ -56,7 +26,8 @@
             value = value[segment];
         }
         return { path, found: true, value: redact(value, segments[segments.length - 1]) };
-    }
+    };
+    if (MODE === "eval_value") return ARG.paths.map(evalPath);
 
     if (MODE === "list_children") {
         const widgets = state.entities?.canvasWidgets || {};

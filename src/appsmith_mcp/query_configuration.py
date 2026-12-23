@@ -1,4 +1,4 @@
-"""Preparação segura de configurações de queries do Appsmith."""
+"""Safe preparation of Appsmith query and datasource configurations."""
 
 from copy import deepcopy
 from typing import Any, Mapping
@@ -7,6 +7,25 @@ from typing import Any, Mapping
 SENSITIVE_HEADER_NAMES = frozenset(
     {"authorization", "proxy-authorization", "apikey", "x-api-key"}
 )
+
+
+REDACTED = "[REDACTED]"
+
+
+def reject_redacted(value: Any) -> None:
+    """Refuse a configuration copied from a read tool: writing the placeholder back would
+    replace the stored secret."""
+    if isinstance(value, Mapping):
+        for child in value.values():
+            reject_redacted(child)
+    elif isinstance(value, list):
+        for child in value:
+            reject_redacted(child)
+    elif isinstance(value, str) and REDACTED in value:
+        raise ValueError(
+            f"the configuration contains {REDACTED}, the placeholder the read tools show instead of a "
+            "stored secret; nothing was written. Send only the keys to change: the others are kept as stored"
+        )
 
 
 def _join_path(parent: str, key: str) -> str:
@@ -42,8 +61,8 @@ def _reject_literal_sensitive_headers(value: Any) -> None:
                     and not ("{{" in header_value and "}}" in header_value)
                 ):
                     raise ValueError(
-                        f"header sensível '{name}' deve usar binding; "
-                        "valor literal recusado"
+                        f"sensitive header '{name}' must use a binding; "
+                        "a literal value is refused"
                     )
         for child in value.values():
             _reject_literal_sensitive_headers(child)
@@ -55,7 +74,8 @@ def _reject_literal_sensitive_headers(value: Any) -> None:
 def prepare_action_configuration(
     config: Mapping[str, Any],
 ) -> tuple[dict[str, Any], list[dict[str, str]]]:
-    """Copia a configuração e retorna seus caminhos de binding."""
+    """Copy the configuration and return it with its binding paths."""
     prepared = deepcopy(dict(config))
+    reject_redacted(prepared)
     _reject_literal_sensitive_headers(prepared)
     return prepared, _binding_paths(prepared)

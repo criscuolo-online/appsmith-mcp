@@ -4,7 +4,6 @@ later, goes through the read-only check, and secrets and errors are reported as 
 import asyncio
 import json
 import unittest
-from unittest import mock
 from unittest.mock import AsyncMock, patch
 
 from appsmith_mcp import server

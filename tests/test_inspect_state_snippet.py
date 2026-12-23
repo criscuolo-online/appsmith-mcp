@@ -1,11 +1,9 @@
 import json
 import subprocess
 import unittest
-from pathlib import Path
 
+from appsmith_mcp.snippets import INSPECT_STATE_JS
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
-SNIPPET = REPO_ROOT / "src" / "appsmith_mcp" / "snippets" / "inspect_state.js"
 
 STATE = {
     "entities": {
@@ -62,7 +60,14 @@ STATE = {
     "evaluations": {
         "tree": {
             "appsmith": {
-                "store": {"filial": "001", "access_token": "token-real"}
+                "store": {"filial": "001", "access_token": "token-real"},
+                "secrets": {
+                    "openaiApiKey": "k", "db_pwd": "k", "setCookie": "k", "awsCredentials": {"id": "k"},
+                    "session": "eyJhbGciOi.eyJzdWIi.c2ln", "header": "Bearer abcdefghij0123456789",
+                    "url": "postgres://app:k@host/db",
+                    "refresh_token": None, "hasSecret": True, "password": "",
+                    "label": "Bearer da conta", "tokenLabel": "Token inválido", "sort_keys": "k",
+                },
             },
             "Tabela1": {"selectedRow": {"id": 7}},
         }
@@ -72,17 +77,17 @@ STATE = {
 
 def inspect(mode: str, argument=None):
     script = f"""
-const fs = require('fs');
 global.MODE = {json.dumps(mode)};
 global.ARG = {json.dumps(argument)};
 global.window = {{ __store: {{ getState: () => ({json.dumps(STATE)}) }} }};
-const result = eval(fs.readFileSync({json.dumps(str(SNIPPET))}, 'utf8'));
+const result = eval({json.dumps(INSPECT_STATE_JS)});
 process.stdout.write(JSON.stringify(result));
 """
     completed = subprocess.run(
         ["node", "-e", script],
         capture_output=True,
         text=True,
+        encoding="utf-8",
     )
     if completed.returncode:
         raise AssertionError(completed.stderr)
@@ -99,14 +104,24 @@ class InspectStateSnippetTests(unittest.TestCase):
         )
 
     def test_eval_value_resolves_path_without_evaluating_code(self):
-        result = inspect("eval_value", {"path": "Tabela1.selectedRow.id"})
-        secret = inspect("eval_value", {"path": "appsmith.store.access_token"})
+        result = inspect("eval_value", {"paths": ["Tabela1.selectedRow.id"]})[0]
+        secret = inspect("eval_value", {"paths": ["appsmith.store.access_token"]})[0]
 
         self.assertEqual(
             result,
             {"path": "Tabela1.selectedRow.id", "found": True, "value": 7},
         )
         self.assertEqual(secret["value"], "[REDACTED]")
+
+    def test_secrets_are_hidden_by_name_and_by_shape(self):
+        value = inspect("eval_value", {"paths": ["appsmith.secrets"]})[0]["value"]
+
+        hidden = {"openaiApiKey", "db_pwd", "setCookie", "awsCredentials", "session", "header"}
+        self.assertEqual({k for k, v in value.items() if v == "[REDACTED]"}, hidden)
+        self.assertEqual(value["url"], "postgres://app:[REDACTED]@host/db")
+        self.assertEqual([value[k] for k in ("refresh_token", "hasSecret", "password")], [None, True, ""])
+        self.assertEqual([value[k] for k in ("label", "tokenLabel", "sort_keys")],
+                         ["Bearer da conta", "Token inválido", "k"])
 
     def test_list_children_returns_only_direct_children(self):
         result = inspect("list_children", {"parent_id": "modal-1"})

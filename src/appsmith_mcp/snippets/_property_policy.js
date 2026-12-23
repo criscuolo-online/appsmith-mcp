@@ -37,7 +37,7 @@
     };
     const dedupe = arr => { const seen = new Set(); return arr.filter(p => (seen.has(p.key) ? false : seen.add(p.key))); };
     const isTriggerPath = p => /^on[A-Z]/.test(p.split(".").pop().split("[")[0]);
-    const topOf = key => key.split(".")[0].split("[")[0];
+    const at = path => path.replace(/\[(\d+)\]/g, ".$1").split(".").reduce((o, k) => (o == null ? o : o[k]), widget);
     const simpleQueryData = /^\{\{\s*([A-Za-z_$][\w$]*)\.data\s*\}\}$/;
     const themeBinding = /^\{\{\s*appsmith\.theme\.[^{}]*\}\}$/;
     const sameJson = (a, b) => JSON.stringify(a) === JSON.stringify(b);
@@ -61,24 +61,25 @@
 
     const merged = {};
     for (const [k, v] of Object.entries(values)) {
-        merged[k] = !replaceKeys.includes(k) && isPlainObject(v) && isPlainObject(widget[k]) ? deepMerge(widget[k], v) : v;
+        merged[k] = !replaceKeys.includes(k) && isPlainObject(v) ? deepMerge(at(k), v) : v;
     }
 
-    const touched = new Set(Object.keys(values));
-    const keep = p => !touched.has(topOf(p.key));
+    // The lists are rebuilt for what is written (a property, or a nested path) and what is under it.
+    const touched = Object.keys(values);
+    const keep = p => !touched.some(k => p.key === k || p.key.startsWith(`${k}.`) || p.key.startsWith(`${k}[`));
     const bindList = (widget.dynamicBindingPathList || []).filter(keep);
     const triggerList = (widget.dynamicTriggerPathList || []).filter(keep);
     const propList = (widget.dynamicPropertyPathList || []).filter(keep);
     const priorJs = new Set((widget.dynamicPropertyPathList || []).map(p => p.key));
 
-    const isTrigger = k => /^on/.test(k) || triggerKeys.includes(k);
+    const isTrigger = k => /^on/.test(k) || isTriggerPath(k) || triggerKeys.includes(k);
     const registered = { bindings: [], triggers: [], literals: [], jsMode: [], clearedSampleDefaults: cleared };
     for (const [k, v] of Object.entries(values)) {
         if (isTrigger(k)) {
             triggerList.push({ key: k });
             registered.triggers.push(k);
             // Custom-widget events have no action-selector UI: the editor keeps them in JS mode.
-            if (widget.type === "CUSTOM_WIDGET" || priorJs.has(k)) { propList.push({ key: k }); registered.jsMode.push(k); }
+            if (/^(WDS_)?CUSTOM_WIDGET$/.test(widget.type) || priorJs.has(k)) { propList.push({ key: k }); registered.jsMode.push(k); }
             continue;
         }
         if (isBinding(merged[k])) {

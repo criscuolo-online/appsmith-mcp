@@ -28,7 +28,7 @@ TABLE_COLUMN_PROPS: frozenset[str] = frozenset({
     "notation", "displayText", "validation", "menuItems", "iconName", "iconAlign",
     "buttonLabel", "buttonColor", "menuColor", "borderRadius", "boxShadow", "originalId",
     "placeholderText", "resetFilterTextOnClose", "buttonVariant", "menuVariant",
-    "iconButtonStyle", "imageSize", "objectFit", "isCellEditable", "index",
+    "iconButtonStyle", "imageSize", "objectFit", "index",
 })
 
 # The event an editable/actionable column type actually fires. Setting the wrong one is
@@ -214,6 +214,13 @@ def validate_widget_updates(
             if col_match and widget_type == "TABLE_WIDGET_V2":
                 col_id, sub = col_match.group(1), col_match.group(2)
                 leaf = sub.split(".")[0]
+                if col_id not in column_types:
+                    problems.append(
+                        f"{name} ({widget_type}): '{prop}' — the table has no column '{col_id}' "
+                        f"(columns: {', '.join(column_types) or 'none yet'}); writing it would create a broken "
+                        "column. Add it with manage_table_columns(add=/from_schema=) or connect_widget_data"
+                    )
+                    continue
                 if leaf not in TABLE_COLUMN_PROPS:
                     warnings.append({
                         "widgetId": widget_id,

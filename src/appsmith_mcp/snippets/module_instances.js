@@ -5,6 +5,7 @@
     const state = store.getState();
     /*@include _xsrf*/
     /*@include _rest_api*/
+    /*@include _drop_canvas*/
     const sleep = ms => new Promise(r => setTimeout(r, ms));
     const appId = state.ui.applications?.currentApplication?.id;
     const pageId = state.entities.pageList?.currentPageId;
@@ -33,7 +34,7 @@
     };
 
     if (OP === "list") {
-        const [list, cons, status] = [await listInstances(), await consumables(), await pullStatus()];
+        const [list, cons, status] = await Promise.all([listInstances(), consumables(), pullStatus()]);
         const modName = id => (cons.modules || []).find(m => m.id === id)?.name;
         return {
             instances: list.map(i => ({
@@ -65,34 +66,30 @@
         }
         // The same module can appear in more than one version; use the one other pages of this app already use
         // (the server refuses an older version: "You are working with an older version of this module").
-        let usadas = null;
-        const versaoDoApp = async (uuid) => {
-            if (!usadas) {
-                usadas = [];
+        let inUse = null;
+        const versionInUse = async (uuid) => {
+            if (!inUse) {
+                inUse = [];
                 for (const pg of (state.entities.pageList?.pages || [])) {
                     const r = await api("GET", `/api/v1/moduleInstances?contextId=${pg.pageId}&contextType=PAGE&viewMode=false`);
-                    if (r.ok) usadas.push(...(r.data || []));
+                    if (r.ok) inUse.push(...(r.data || []));
                 }
             }
-            return usadas.find(i => i.moduleUUID === uuid)?.sourceModuleId || null;
+            return inUse.find(i => i.moduleUUID === uuid)?.sourceModuleId || null;
         };
         for (const spec of ARGS.instances) {
-            const candidatos = modulesFor(spec);
-            const base = candidatos[candidatos.length - 1];
-            const preferida = base ? await versaoDoApp(base.moduleUUID) : null;
+            const candidates = modulesFor(spec);
+            const base = candidates[candidates.length - 1];
+            const preferred = base ? await versionInUse(base.moduleUUID) : null;
             // A JS/query instance is created by API: use the version id other pages already use, even when the
             // consumables list still shows the older one.
-            const mod = candidatos.find(m => m.id === preferida) || (base && preferida && base.type !== "UI_MODULE"
-                ? { ...base, id: preferida } : base);
+            const mod = candidates.find(m => m.id === preferred) || (base && preferred && base.type !== "UI_MODULE"
+                ? { ...base, id: preferred } : base);
             if (!mod) { out.push({ name: spec.name, error: `module ${spec.module} is not available to this app (published packages of the workspace only)` }); continue; }
             let inst = null;
             if (mod.type === "UI_MODULE") {
                 // Same as dragging the module onto the canvas: the editor creates the instance and saves the page.
-                let parentId = spec.parent_id || "0";
-                if (cw[parentId] && cw[parentId].type !== "CANVAS_WIDGET") {
-                    const inner = Object.values(cw).find(c => c.parentId === parentId && c.type === "CANVAS_WIDGET");
-                    if (inner) parentId = inner.widgetId;
-                }
+                const parentId = dropCanvas(cw, spec.parent_id || "0");
                 if (!cw[parentId]) { out.push({ name: spec.name, error: `parent ${spec.parent_id} not found` }); continue; }
                 const widgetId = "w_" + Math.random().toString(36).slice(2, 10);
                 store.dispatch({
@@ -230,30 +227,30 @@
 
     if (OP === "pull") {
         // The pull of a big app can take longer than the 60 s BiDi call: the POST runs in the tab and its
-        // answer (with the server error message) is kept in window.__l360Pull. Calling again returns it.
-        const guardado = window.__l360Pull;
-        if (guardado && guardado.appId === appId && guardado.done) {
-            window.__l360Pull = null;
-            return { ...guardado.result, after: await pullStatus(),
+        // answer (with the server error message) is kept in window.__mcpPackagePull. Calling again returns it.
+        const kept = window.__mcpPackagePull;
+        if (kept && kept.appId === appId && kept.done) {
+            window.__mcpPackagePull = null;
+            return { ...kept.result, after: await pullStatus(),
                 note: "result of the pull started earlier in this tab; refresh_page to load new versions" };
         }
-        if (guardado && guardado.appId === appId && !guardado.done)
-            return { pending: true, startedAt: guardado.startedAt, status: await pullStatus(),
+        if (kept && kept.appId === appId && !kept.done)
+            return { pending: true, startedAt: kept.startedAt, status: await pullStatus(),
                 note: "pull still running in this tab; call again later (do not reload the page)" };
         const before = await pullStatus();
         if (before !== "UPGRADABLE") return { before, upToDate: before === "UPGRADED" || before === null, note: "nothing to update" };
-        const corrida = { appId, done: false, startedAt: new Date().toISOString(), result: null };
-        window.__l360Pull = corrida;
-        const pedido = api("POST", `/api/v1/packages/${appId}/pull?requestPageId=${pageId}`)
-            .then(r => { corrida.result = r.ok
+        const pull = { appId, done: false, startedAt: new Date().toISOString(), result: null };
+        window.__mcpPackagePull = pull;
+        const request = api("POST", `/api/v1/packages/${appId}/pull?requestPageId=${pageId}`)
+            .then(r => { pull.result = r.ok
                 ? { before, ok: true, status: r.status, instancesUpdated: ((r.data && r.data.moduleInstances) || []).length }
                 : { before, ok: false, status: r.status, error: r.error }; })
-            .catch(e => { corrida.result = { before, ok: false, error: String(e && e.message || e) }; })
-            .finally(() => { corrida.done = true; });
-        const rapido = await Promise.race([pedido.then(() => true), sleep(45000).then(() => false)]);
-        if (rapido) { window.__l360Pull = null; return { ...corrida.result, after: await pullStatus(),
+            .catch(e => { pull.result = { before, ok: false, error: String(e && e.message || e) }; })
+            .finally(() => { pull.done = true; });
+        const quick = await Promise.race([request.then(() => true), sleep(45000).then(() => false)]);
+        if (quick) { window.__mcpPackagePull = null; return { ...pull.result, after: await pullStatus(),
             note: "refresh_page so the editor loads the new module versions" }; }
-        return { pending: true, startedAt: corrida.startedAt, status: await pullStatus(),
+        return { pending: true, startedAt: pull.startedAt, status: await pullStatus(),
             note: "pull still running in this tab; call update_app_packages again later (do not reload the page)" };
     }
 

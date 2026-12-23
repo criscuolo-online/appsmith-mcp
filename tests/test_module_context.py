@@ -4,7 +4,7 @@ import asyncio
 import unittest
 
 from appsmith_mcp import server
-from tests.snippet_harness import FakeClient, find_node, keys, root_widget
+from tests.snippet_harness import FakeClient, find_node, root_widget
 
 MOD, PKG, LAYOUT = "m1", "p1pkg", "lay1"
 

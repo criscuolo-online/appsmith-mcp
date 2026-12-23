@@ -73,7 +73,7 @@
         }
         const w = cwAll[e.widget_id];
         if (!w) { results.push({ ...r, error: "widget not found on the current page. Fan-out reaches only the loaded page — if this widget is on another page, switch_page to it and retry; for a custom widget replicated across pages, use sync_custom_widget from a source on this page." }); continue; }
-        if (w.type !== "CUSTOM_WIDGET") {
+        if (!/^(WDS_)?CUSTOM_WIDGET$/.test(w.type)) {
             results.push({ ...r, error: `target is ${w.type}, expected a CUSTOM_WIDGET` });
             continue;
         }

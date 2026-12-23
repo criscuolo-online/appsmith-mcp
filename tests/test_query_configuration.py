@@ -40,7 +40,7 @@ class QueryConfigurationTests(unittest.TestCase):
         secret = "Bearer segredo-que-nao-pode-aparecer"
         for name in ("Authorization", "apikey", "X-API-Key", "Proxy-Authorization"):
             with self.subTest(name=name):
-                with self.assertRaisesRegex(ValueError, "header sensível") as raised:
+                with self.assertRaisesRegex(ValueError, "sensitive header") as raised:
                     prepare_action_configuration(
                         {"headers": [{"key": name, "value": secret}]}
                     )
@@ -74,7 +74,7 @@ class QueryConfigurationTests(unittest.TestCase):
             ]
         }
 
-        with self.assertRaisesRegex(ValueError, "header sensível"):
+        with self.assertRaisesRegex(ValueError, "sensitive header"):
             prepare_action_configuration(config)
 
 

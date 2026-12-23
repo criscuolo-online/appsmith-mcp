@@ -1,0 +1,146 @@
+"""The browser connection, against a fake Firefox that speaks BiDi over a real websocket."""
+
+import asyncio
+import json
+import os
+import sys
+import unittest
+from unittest import mock
+
+import websockets
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
+
+from appsmith_mcp import bidi, server
+
+
+class FakeFirefox:
+    """One session at a time, like the real one; `tabs` maps context id -> URL."""
+
+    def __init__(self, tabs):
+        self.tabs, self.session, self.commands = tabs, None, []
+
+    async def __aenter__(self):
+        self._server = await websockets.serve(self._talk, "127.0.0.1", 0)
+        self.port = self._server.sockets[0].getsockname()[1]
+        self.url = f"ws://127.0.0.1:{self.port}/session"
+        return self
+
+    async def __aexit__(self, *_):
+        self._server.close()
+        await self._server.wait_closed()
+
+    async def _talk(self, ws):
+        async for raw in ws:
+            msg = json.loads(raw)
+            method, params = msg["method"], msg["params"]
+            self.commands.append(method)
+            tab = params.get("context") or params.get("root") or (params.get("target") or {}).get("context")
+            error = result = None
+            if method == "session.new":
+                if self.session:
+                    error = "session not created"
+                self.session, result = True, {"sessionId": "s1"}
+            elif method == "session.end":
+                self.session, result = None, {}
+            elif tab and tab not in self.tabs:
+                error = "no such frame"
+            elif method == "browsingContext.getTree":
+                result = {"contexts": [{"context": c, "url": u} for c, u in self.tabs.items() if not tab or c == tab]}
+            elif method == "script.evaluate":
+                result = {"type": "success", "result": {"type": "boolean", "value": True}}
+            elif method == "browsingContext.captureScreenshot":
+                error = "invalid argument" if "clip" in params else None
+                result = {"data": "aGk="}
+            if "HANG" in str(params):
+                continue
+            await ws.send(json.dumps({"id": msg["id"], "type": "error", "error": error, "message": error} if error
+                                     else {"id": msg["id"], "type": "success", "result": result}))
+
+
+TABS = {"blank": "about:blank", "editor": "http://appsmith/app/x/page1-p1/edit"}
+
+
+class BiDiSessionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_the_session_ends_when_the_mcp_client_disconnects(self):
+        async with FakeFirefox(dict(TABS)) as firefox:
+            env = {**os.environ, "APPSMITH_BIDI_PORT": str(firefox.port), "PYTHONPATH": os.pathsep.join(sys.path)}
+            params = StdioServerParameters(command=sys.executable, args=["-m", "appsmith_mcp.server"], env=env)
+            async with stdio_client(params) as streams, ClientSession(*streams) as session:
+                await session.initialize()
+                result = await session.call_tool("get_url", {})
+                self.assertIn("page1-p1", result.content[0].text)
+                self.assertTrue(firefox.session)
+            for _ in range(40):
+                if not firefox.session:
+                    break
+                await asyncio.sleep(0.1)
+            self.assertIn("session.end", firefox.commands)
+
+    async def test_get_url_reads_the_attached_tab(self):
+        async with FakeFirefox(dict(TABS)) as firefox:
+            with mock.patch.object(bidi, "BIDI_WS_URL", firefox.url):
+                client = bidi.BiDiClient()
+                await client.connect()
+                self.assertEqual(await client.get_url(), TABS["editor"])
+                await client.close()
+
+    async def test_a_closed_tab_is_replaced_on_the_next_call(self):
+        async with FakeFirefox(dict(TABS)) as firefox:
+            with mock.patch.object(bidi, "BIDI_WS_URL", firefox.url), \
+                    mock.patch.multiple(server, client=bidi.BiDiClient(), ready=False):
+                await server.get_url()
+                del firefox.tabs["editor"]
+                firefox.tabs["other"] = "http://appsmith/app/x/page2-p2/edit"
+                with self.assertRaisesRegex(RuntimeError, "no such frame"):
+                    await server.get_url()
+                before = firefox.commands.count("script.evaluate")
+                self.assertEqual((await server.get_url())["url"], firefox.tabs["other"])
+                self.assertEqual(firefox.commands.count("script.evaluate"), before + 1, "the new page must be bootstrapped")
+                self.assertEqual(firefox.commands.count("session.new"), 1)
+                await server.client.close()
+
+    async def test_no_answer_in_time_says_so_and_the_connection_goes_on(self):
+        async with FakeFirefox(dict(TABS)) as firefox:
+            with mock.patch.object(bidi, "BIDI_WS_URL", firefox.url):
+                client = bidi.BiDiClient()
+                await client.connect()
+                with self.assertRaisesRegex(TimeoutError, "re-read the state"):
+                    await client.run_snippet("HANG", timeout=0.2)
+                self.assertTrue(await client.run_snippet("1"))
+                await client.close()
+
+    async def test_a_long_batch_gets_more_time(self):
+        self.assertEqual(server._batch_timeout(None, 10000), 60)
+        self.assertEqual(server._batch_timeout([1] * 12, 10000), 180)
+
+    async def test_a_refused_crop_is_an_error_not_another_picture(self):
+        async with FakeFirefox(dict(TABS)) as firefox:
+            with mock.patch.object(bidi, "BIDI_WS_URL", firefox.url):
+                client = bidi.BiDiClient()
+                await client.connect()
+                self.assertEqual(await client.capture_screenshot(), "aGk=")
+                with self.assertRaisesRegex(RuntimeError, "refused to capture"):
+                    await client.capture_screenshot(clip={"type": "box", "x": 0, "y": 0, "width": 1, "height": 1})
+                await client.close()
+
+
+class RemoteValueTests(unittest.TestCase):
+    def test_an_object_met_again_is_not_empty(self):
+        # Firefox sends a repeated object only once; later ones carry just its `internalId`.
+        names = {"type": "array", "internalId": "i1", "value": [{"type": "string", "value": "a"}]}
+        value = {"type": "array", "value": [
+            {"type": "object", "value": [["names", names]]},
+            {"type": "object", "value": [["names", {"type": "array", "internalId": "i1"}]]}]}
+        out = bidi.BiDiClient._unwrap_remote_value(value)
+        self.assertEqual(out, [{"names": ["a"]}, {"names": ["a"]}])
+        out[0]["names"].append("b")
+        self.assertEqual(out[1]["names"], ["a"], "each result must be independent")
+
+    def test_an_object_inside_itself_ends(self):
+        loop = {"type": "object", "internalId": "i1", "value": [["me", {"type": "object", "internalId": "i1"}]]}
+        self.assertEqual(bidi.BiDiClient._unwrap_remote_value(loop), {"me": None})
+
+
+if __name__ == "__main__":
+    unittest.main()

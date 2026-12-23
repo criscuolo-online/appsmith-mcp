@@ -77,6 +77,32 @@ class BiDiSessionTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.sleep(0.1)
             self.assertIn("session.end", firefox.commands)
 
+    async def test_a_terminated_process_ends_the_session_and_exits(self):
+        # The signal is raised inside the process: Windows cannot send one from outside. stdin stays
+        # open, as when a client only sends the signal.
+        code = ("import signal, threading, time\n"
+                "from appsmith_mcp import server\n"
+                "def stop():\n"
+                "    while server.client.context_id is None: time.sleep(0.05)\n"
+                "    signal.raise_signal(signal.SIGTERM)\n"
+                "threading.Thread(target=stop, daemon=True).start()\n"
+                "server.main()\n")
+        hello = {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}
+        messages = [{"id": 1, "method": "initialize", "params": hello}, {"method": "notifications/initialized"},
+                    {"id": 2, "method": "tools/call", "params": {"name": "get_url", "arguments": {}}}]
+        async with FakeFirefox(dict(TABS)) as firefox:
+            env = {**os.environ, "APPSMITH_BIDI_PORT": str(firefox.port), "PYTHONPATH": os.pathsep.join(sys.path)}
+            pipe = asyncio.subprocess.PIPE
+            process = await asyncio.create_subprocess_exec(sys.executable, "-c", code, env=env, stdin=pipe, stdout=pipe, stderr=pipe)
+            try:
+                for message in messages:
+                    process.stdin.write(json.dumps({"jsonrpc": "2.0", **message}).encode() + b"\n")
+                await asyncio.wait_for(process.wait(), 15)
+            finally:
+                if process.returncode is None:
+                    process.kill()
+            self.assertIn("session.end", firefox.commands)
+
     async def test_get_url_reads_the_attached_tab(self):
         async with FakeFirefox(dict(TABS)) as firefox:
             with mock.patch.object(bidi, "BIDI_WS_URL", firefox.url):

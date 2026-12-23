@@ -2,7 +2,9 @@ import asyncio
 import base64
 import json
 from datetime import datetime, timedelta, timezone
+import os
 import re
+import signal
 import sys
 import time
 from collections import defaultdict, deque
@@ -142,11 +144,17 @@ async def _lifespan(_server):
     """End the browser session when the MCP client goes away: Firefox allows only one, and a session
     left behind blocks the next connection. It must happen here, in the event loop that owns the
     socket."""
+    interrupted = False
     try:
         yield
+    except asyncio.CancelledError:
+        interrupted = True
+        raise
     finally:
         with anyio.CancelScope(shield=True):
             await client.close()
+        if interrupted:
+            os._exit(0)  # a normal exit would wait for the thread that reads stdin
 
 
 mcp = AppsmithMCP("appsmith-mcp", lifespan=_lifespan)
@@ -4459,6 +4467,8 @@ async def delete_workflows(workflow_ids: list[str], confirm: bool = False):
 
 
 def main():
+    # SIGTERM would kill the process with the session still open; as an interrupt, _lifespan runs.
+    signal.signal(signal.SIGTERM, lambda *_: signal.raise_signal(signal.SIGINT))
     mcp.run()
 
 
